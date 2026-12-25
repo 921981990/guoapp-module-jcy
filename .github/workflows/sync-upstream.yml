@@ -1,0 +1,76 @@
+name: Sync upstream jcy protocol
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [upstream-update]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync constants and pack module
+        id: sync
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/sync_upstream.py
+
+      - name: Commit synced files
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add main.js manifest.json upstream-lock.json index.json dist/SHA256SUMS
+          if [ -f sync-report.md ]; then
+            git add sync-report.md
+          else
+            git rm --cached --ignore-unmatch sync-report.md >/dev/null 2>&1 || true
+            rm -f sync-report.md
+          fi
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+          else
+            git commit -m "chore: sync upstream jcy ${{ steps.sync.outputs.version }}"
+            git push
+          fi
+
+      - name: Create release
+        if: steps.sync.outputs.version_bumped == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.sync.outputs.version }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          ZIP: ${{ steps.sync.outputs.zip }}
+          SHA256: ${{ steps.sync.outputs.sha256 }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" "$ZIP" \
+              --title "囧次元模块 $VERSION" \
+              --notes "同步上游常量自动构建。SHA-256: $SHA256"
+          fi
+
+      - name: Open protocol review issue
+        if: steps.sync.outputs.protocol_changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="上游协议文件变更，需要人工复核移植"
+          if gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number' | grep -q .; then
+            echo "issue already open"
+          else
+            gh issue create --title "$TITLE" --body-file sync-report.md
+          fi
