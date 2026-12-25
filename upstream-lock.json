@@ -1,0 +1,22 @@
+{
+  "repo": "muedsa/plugscape-plugin-jcy",
+  "ref": "main",
+  "commit": "8fe2b4e6e20a3c7ea4165bbacabb27df8cfa59a8",
+  "checked_at": "2026-12-25T12:10:29Z",
+  "files": {
+    "src/consts.ts": "c951251493f357c9a579314ec4fe68128b31f5ba6d0b9e7a65b6293d04c094ab",
+    "src/magic.ts": "03aafdb933e304ae023c7d71c1d1444bebe0e9a65b92315da1a32c0ef736ae9a",
+    "src/bootstrap.ts": "e4ad8efebde5a1c487f4787bd8789de544288f5dca89e248f2139061808e1122",
+    "src/api.ts": "2cea964f93c3194eab7655fd82c5279c48ab685a3d84bdd5501df4c857f975b2",
+    "src/bytes.ts": "8d8e270be6d3729d710a28c4cdab058ff1bd5eacb4f1d66b41a31de8a6912a9b",
+    "src/device.ts": "9bf7414fe4bbb0911ea75df3eb7e5d7d9917cc7923a2b79bd804034843d70f53",
+    "src/config.ts": "4706a89612313900a61e4390d74606ee44ccd36e3c44867f63a1ec550d2c111e",
+    "src/play.ts": "a2dd43e36b05ad0f44d3cb88c071ad8f864d5ed0ef0fa0df4c6d6dfdbee558b2",
+    "src/media.ts": "0d3aebcd3fd160b838d94a699fac930e0627057bcea56c42f85b36faddd08b0a",
+    "src/detail.ts": "35a79a0a621ccee1b58ceea7fe7011f1469a5b6bc04bd151a77940f84508e0a5",
+    "src/home.ts": "473990bb1c588095715e4693e6970238219e9ea89964132ef107eac36d30aece",
+    "src/categories.ts": "c3fc1b6c9d2ea1514ffb02d1f3ecbca1dcee18092f8907bd760fb208caf1a0b3",
+    "src/search.ts": "348535fa473e12079151895e1fbdb4ccffccabced75d36487a5b44f1c9eea0db",
+    "src/models.ts": "bb3ebe949c834670b4627ea765d017265603ff5ef9f827bf1603f57c0921c33e"
+  }
+}

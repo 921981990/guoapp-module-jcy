@@ -1,0 +1,30 @@
+{
+  "id": "jcy",
+  "name": "囧次元",
+  "version": "1.0.2",
+  "description": "囧次元动漫源，MagicSDK V3 协议，移植自 muedsa/plugscape-plugin-jcy",
+  "runtime": "js",
+  "api": 2,
+  "adult": false,
+  "hosts": [
+    "qbfbf.zshtys888.com",
+    "rgxbm.xiaoxiangkj.com",
+    "1.14.219.185",
+    "101.32.65.111",
+    "43.162.221.241",
+    "43.162.187.126",
+    "42.194.164.97"
+  ],
+  "dynamicHosts": {
+    "mode": "script",
+    "max": 8,
+    "httpsOnly": false
+  },
+  "aliases": [
+    "囧次元动漫"
+  ],
+  "capabilities": [
+    "search"
+  ],
+  "allowEmptyCatalog": true
+}

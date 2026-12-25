@@ -1,0 +1,10 @@
+[
+  {
+    "id": "jcy",
+    "name": "囧次元",
+    "version": "1.0.2",
+    "description": "囧次元动漫源，MagicSDK V3 协议，移植自 muedsa/plugscape-plugin-jcy",
+    "repo": "921981990/guoapp-module-jcy",
+    "adult": false
+  }
+]
