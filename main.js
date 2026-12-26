@@ -1,8 +1,8 @@
 // 囧次元 guoapp 站源模块
-// 协议移植自 muedsa/plugscape-plugin-jcy（MIT）。
+// 协议逆向自囧次元官方安卓版（jcy555.com）。
 // 所有函数同步执行；MagicSDK V3 加解密在模块内实现，只调用宿主提供的同步原语。
 
-// >>> SYNC CONSTANTS START
+// >>> CONSTANTS START
 var CFG = {
   APP_ID: "316890437103771648",
   ADDR_APP_ID: "2090640174649008128",
@@ -54,7 +54,7 @@ var CFG = {
   ADULT_RE: /伦理|福利|写真|三级|里番|无码|有码|成人|情色|色情|18禁|H漫/,
   NON_ANIME_CAT_RE: /电影解说|真人短剧|短剧|电视剧|综艺|纪录片|体育|直播|午夜|伦理|福利/
 };
-// <<< SYNC CONSTANTS END
+// <<< CONSTANTS END
 
 var KV = {
   DID: "jcy.v1.did",
