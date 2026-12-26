@@ -1,0 +1,81 @@
+name: Health check (jcy version + API)
+
+on:
+  schedule:
+    # Daily 04:30 UTC = 12:30 Asia/Shanghai
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: health-check
+  cancel-in-progress: false
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check 囧次元 version on jcy555.com
+        id: version
+        run: |
+          python3 scripts/check_jcy_version.py > version.json
+          cat version.json
+          echo "changed=$(python3 -c 'import json;print(str(json.load(open("version.json"))["changed"]).lower())')" >> "$GITHUB_OUTPUT"
+          echo "ok=$(python3 -c 'import json;print(str(json.load(open("version.json"))["ok"]).lower())')" >> "$GITHUB_OUTPUT"
+
+      - name: Live API health check
+        id: health
+        continue-on-error: true
+        run: |
+          set +e
+          node scripts/health_check.js > health.json 2> health.log
+          code=$?
+          cat health.log
+          cat health.json
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Open or update alert issue
+        if: steps.version.outputs.changed == 'true' || steps.health.outputs.code != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="[health] 囧次元新版或接口异常"
+          {
+            echo "健康检查发现异常（$(date -u +%FT%TZ)）："
+            echo
+            echo "## 官网版本"
+            echo '```json'
+            cat version.json
+            echo '```'
+            echo
+            echo "## 接口健康检查"
+            echo '```'
+            cat health.log
+            echo '```'
+            echo
+            echo "处理方式：确认模块是否仍可用；若协议已变，下载官网新版 APK 解包分析并移植，完成后更新 jcy-version.json 基线并关闭本 issue。"
+          } > issue-body.md
+          existing=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file issue-body.md
+            gh issue comment "$existing" --body "健康检查再次发现异常，issue 正文已更新（$(date -u +%FT%TZ)）。"
+          else
+            gh issue create --title "$title" --body-file issue-body.md
+          fi
+
+      - name: Fail the run when unhealthy
+        if: steps.health.outputs.code != '0'
+        run: |
+          echo "Live API health check failed; see issue and logs above."
+          exit 1
