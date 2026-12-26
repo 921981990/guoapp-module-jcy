@@ -1,0 +1,69 @@
+name: Release module
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（留空则 patch +1）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify
+        run: |
+          node --check main.js
+          node tests/main.test.js
+          python3 -m py_compile scripts/release.py scripts/check_jcy_version.py
+          python3 -c "import json; json.load(open('manifest.json')); json.load(open('index.json'))"
+
+      - name: Package
+        id: pkg
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            python3 scripts/release.py --version "${{ inputs.version }}" > release.json
+          else
+            python3 scripts/release.py > release.json
+          fi
+          cat release.json
+          echo "version=$(python3 -c 'import json;print(json.load(open("release.json"))["version"])')" >> "$GITHUB_OUTPUT"
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Commit version bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json index.json dist/
+          git commit -m "chore: release ${{ steps.pkg.outputs.version }}"
+          git push
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.pkg.outputs.version }}"
+          sha=$(python3 -c 'import json;print(json.load(open("release.json"))["sha256"])')
+          notes="jcy-${version}.zip SHA-256: \`${sha}\`"
+          if gh release view "v${version}" >/dev/null 2>&1; then
+            gh release upload "v${version}" "dist/jcy-${version}.zip" --clobber
+            gh release edit "v${version}" --notes "$notes"
+          else
+            gh release create "v${version}" "dist/jcy-${version}.zip" \
+              --title "v${version}" --notes "$notes"
+          fi
