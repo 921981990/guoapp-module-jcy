@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Force a patch version bump and release (manual code fixes)"
+        type: boolean
+        default: false
+      ack_protocol:
+        description: "Acknowledge upstream protocol drift after manual porting"
+        type: boolean
+        default: false
   repository_dispatch:
     types: [upstream-update]
 
@@ -11,9 +20,14 @@ permissions:
   contents: write
   issues: write
 
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -25,14 +39,27 @@ jobs:
         id: sync
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/sync_upstream.py
+          RELEASE: ${{ inputs.release }}
+          ACK_PROTOCOL: ${{ inputs.ack_protocol }}
+        run: |
+          args=""
+          if [ "$RELEASE" = "true" ]; then args="$args --bump-version"; fi
+          if [ "$ACK_PROTOCOL" = "true" ]; then args="$args --ack-protocol"; fi
+          python3 scripts/sync_upstream.py $args
+
+      - name: Verify generated files
+        run: |
+          node --check main.js
+          python3 -m py_compile scripts/sync_upstream.py
+          python3 -c "import json; [json.load(open(f)) for f in ('manifest.json','index.json','upstream-lock.json')]"
+          cd dist && sha256sum -c SHA256SUMS
 
       - name: Commit synced files
         if: steps.sync.outputs.changed == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add main.js manifest.json upstream-lock.json index.json dist/SHA256SUMS
+          git add main.js manifest.json upstream-lock.json index.json dist/
           if [ -f sync-report.md ]; then
             git add sync-report.md
           else
@@ -56,7 +83,7 @@ jobs:
           SHA256: ${{ steps.sync.outputs.sha256 }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists"
+            gh release upload "$TAG" "$ZIP" --clobber
           else
             gh release create "$TAG" "$ZIP" \
               --title "囧次元模块 $VERSION" \
@@ -69,8 +96,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TITLE="上游协议文件变更，需要人工复核移植"
-          if gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number' | grep -q .; then
-            echo "issue already open"
+          NUMBER=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$NUMBER" ]; then
+            gh issue edit "$NUMBER" --body-file sync-report.md
           else
             gh issue create --title "$TITLE" --body-file sync-report.md
           fi
