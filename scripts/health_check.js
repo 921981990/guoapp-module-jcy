@@ -42,7 +42,7 @@ const host = {
   randomBytes: (n) => new Uint8Array(crypto.randomBytes(n)),
   cacheGet: (k) => (k in cache ? cache[k] : null),
   cacheSet: (k, v) => { cache[k] = v; },
-  loadState: () => "android-0123456789abcdef",
+  loadState: () => "android-" + crypto.randomBytes(8).toString("hex"),
   saveState: () => {},
   aesCbcDecrypt: (key, iv, data) => {
     const d = crypto.createDecipheriv("aes-256-cbc", key, iv);
@@ -75,20 +75,39 @@ function step(name, fn, check) {
   }
 }
 
+// Randomize category, page, keyword, title and episode every run so the
+// daily check does not leave a fixed request pattern.
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const pause = () => {
+  const ms = 500 + Math.floor(Math.random() * 2000);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+const KEYWORDS = ["鬼灭", "进击", "咒术", "海贼", "火影", "间谍", "葬送", "药屋",
+  "排球", "网球", "柯南", "哆啦", "樱桃", "蜡笔", "奥特", "假面", "斗罗", "吞噬",
+  "完美", "遮天", "凡人", "仙逆", "牧神", "剑来", "雪鹰", "武动", "元尊", "大主宰"];
+
 const cats = step("categories", () => api.categories(true),
   (r) => Array.isArray(r) && r.length > 0);
-step("catalog", () => api.catalogPage(1, cats ? cats[0].id : ""),
+pause();
+step("catalog",
+  () => api.catalogPage(1 + Math.floor(Math.random() * 3), cats ? pick(cats).id : ""),
   (r) => r && Array.isArray(r.items) && r.items.length > 0);
-const search = step("search", () => api.search(1, "鬼灭"),
+pause();
+const keyword = pick(KEYWORDS);
+const search = step("search", () => api.search(1, keyword),
   (r) => r && Array.isArray(r.items) && r.items.length > 0);
 let detail = null;
 if (search) {
-  detail = step("detail", () => api.detail(search.items[0].sourceId),
+  pause();
+  const item = pick(search.items.slice(0, 10));
+  console.error("picked keyword=" + keyword + " title=" + (item.title || item.sourceId));
+  detail = step("detail", () => api.detail(item.sourceId),
     (r) => r && r.drama && Array.isArray(r.chapters) && r.chapters.length > 0);
 }
 if (detail) {
+  pause();
   step("resolveMedia",
-    () => api.resolveMedia({ chapter: detail.chapters[0], dramaTitle: detail.drama.title }),
+    () => api.resolveMedia({ chapter: pick(detail.chapters), dramaTitle: detail.drama.title }),
     (r) => r && typeof r.url === "string" && /^https?:\/\//.test(r.url));
 }
 
