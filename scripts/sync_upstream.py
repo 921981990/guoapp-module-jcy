@@ -309,7 +309,9 @@ def main(argv=None):
 
     manifest_text = read_text_if_exists(MANIFEST)
     manifest = json.loads(manifest_text) if manifest_text else {}
-    hosts = list(manifest.get("hosts", []))
+    # Rebuild from current constants so stale hosts are pruned instead of
+    # accumulating forever. Manual hosts in manifest.json are not kept.
+    hosts = []
     for url in consts["ADDR_NODES"] + consts["DEFAULT_HOSTS"]:
         host = host_from_url(url)
         if host and host not in hosts:
