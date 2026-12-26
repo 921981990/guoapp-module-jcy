@@ -44,6 +44,8 @@ python3 scripts/sync_upstream.py   # 同时生成 dist/jcy-<版本>.zip
 
 协议文件漂移时，旧哈希会保留在 `upstream-lock.json` 的 `files` 里，新哈希记在 `pending_protocol_files`，后续同步会持续提醒。人工复核并完成移植后，手动触发 workflow 并勾选 `ack_protocol`（或本地运行 `python3 scripts/sync_upstream.py --ack-protocol`）确认接受新哈希。
 
+`manifest.json` 的 `hosts` 每次同步都按当前常量重建，旧主机自动清理，手动加的主机不会保留。
+
 手动修改 `main.js` 后要发布时，手动触发 workflow 并勾选 `release`，会强制 patch 版本 +1、打包并创建 Release；也可以先手动改 `manifest.json` 的版本号，再触发一次普通同步。
 
 ## 运行时同步
