@@ -581,7 +581,7 @@ var INTEGRITY_LABEL = toBytes("payload-integrity");
 function v3Encrypt(secret, plainBytes) {
   var secretBytes = toBytes(secret);
   var nowSec = Math.floor(Date.now() / 1000);
-  var slot = Math.floor(nowSec / 3600);
+  var slot = Math.floor(nowSec / (CFG.WIRE_MASK_SLOT_SECONDS || 3600));
   var slotBe = writeU64BE(slot);
   var wireMask = hmacSha256(secretBytes, concatBytes([slotBe, WIRE_MASK_LABEL]));
   var obfuscated = new Uint8Array([1, 0xe4 ^ wireMask[0]]);
@@ -813,6 +813,15 @@ function registerDynamicHosts(hosts) {
   }
 }
 
+function withDefaultHosts(hosts) {
+  var out = [];
+  var all = asArray(hosts).concat(CFG.DEFAULT_HOSTS);
+  for (var i = 0; i < all.length; i++) {
+    if (all[i] && out.indexOf(all[i]) < 0) out.push(all[i]);
+  }
+  return out;
+}
+
 function resolveHosts() {
   var nodes = CFG.ADDR_NODES;
   for (var i = 0; i < nodes.length; i++) {
@@ -839,11 +848,11 @@ function resolveHosts() {
         if (base && out.indexOf(base) < 0) out.push(base);
       }
       if (out.length > 0) {
-        state.hosts = out;
+        state.hosts = withDefaultHosts(out);
         state.hostIndex = 0;
         writeCacheJson(KV.HOSTS, out, CFG.HOSTS_CACHE_TTL_MS);
         registerDynamicHosts(out);
-        return out;
+        return state.hosts;
       }
     } catch (e) {
       host.log("jcy 寻址节点失败: " + e.message);
@@ -853,7 +862,10 @@ function resolveHosts() {
 }
 
 function getHosts() {
-  if (state.hosts && state.hosts.length > 0) return state.hosts;
+  if (state.hosts && state.hosts.length > 0) {
+    state.hosts = withDefaultHosts(state.hosts);
+    return state.hosts;
+  }
   var cached = readCacheJson(KV.HOSTS);
   if (Array.isArray(cached)) {
     var out = [];
@@ -861,7 +873,7 @@ function getHosts() {
       if (typeof cached[i] === "string" && /^https?:\/\//i.test(cached[i])) out.push(cached[i]);
     }
     if (out.length > 0) {
-      state.hosts = out;
+      state.hosts = withDefaultHosts(out);
       registerDynamicHosts(out);
       return state.hosts;
     }
@@ -934,6 +946,7 @@ function apiCallRaw(path, payload) {
   var plainBytes = toBytes(JSON.stringify(payload || {}));
   var hosts = getHosts();
   var refreshed = false;
+  var lastErrorResponse = null;
   for (var attempt = 0; attempt < 2; attempt++) {
     for (var offset = 0; offset < hosts.length; offset++) {
       var index = (state.hostIndex + offset) % hosts.length;
@@ -962,6 +975,11 @@ function apiCallRaw(path, payload) {
           binary: true,
           timeoutMs: CFG.API_TIMEOUT_MS
         });
+        var httpStatus = Number(resp.status || resp.statusCode || 0);
+        if (httpStatus === 429 || httpStatus >= 500) {
+          host.log("jcy 接口失败 " + path + " " + base.replace(/^https?:\/\//i, "") + ": HTTP " + httpStatus);
+          continue;
+        }
         var raw = resp.body;
         if (!raw || raw.length === 0) continue;
         var responseBytes;
@@ -972,9 +990,24 @@ function apiCallRaw(path, payload) {
         }
         var parsed = parseJson(fromBytes(responseBytes));
         if (!isRecord(parsed)) continue;
-        if (parsed.code === 403 && !parsed.data) break;
-        if (parsed.code === 200 || parsed.success === true) state.hostIndex = index;
-        return parsed;
+        if (parsed.code === 200 || parsed.success === true) {
+          state.hostIndex = index;
+          return parsed;
+        }
+        if (parsed.code === 403 && !parsed.data) {
+          lastErrorResponse = parsed;
+          break;
+        }
+        // Business errors (including 4032/4205 playback codes) are the
+        // same on every host. Server-side and rate-limit codes may be
+        // host-specific, so keep trying the remaining hosts and the
+        // bootstrap refresh for those.
+        var code = Number(parsed.code);
+        if (code > 0 && [408, 429, 500, 502, 503, 504].indexOf(code) < 0) {
+          return parsed;
+        }
+        lastErrorResponse = parsed;
+        host.log("jcy 接口失败 " + path + " " + base.replace(/^https?:\/\//i, "") + ": code " + parsed.code);
       } catch (e) {
         host.log("jcy 接口失败 " + path + " " + base.replace(/^https?:\/\//i, "") + ": " + e.message);
       }
@@ -984,7 +1017,7 @@ function apiCallRaw(path, payload) {
     refreshBootstrap();
     hosts = getHosts();
   }
-  return null;
+  return lastErrorResponse;
 }
 
 function apiCall(path, payload) {
@@ -993,7 +1026,7 @@ function apiCall(path, payload) {
   if (response.code === 200 || response.success === true) {
     return response.data === undefined || response.data === null ? {} : response.data;
   }
-  return response.data === undefined ? null : response.data;
+  return null;
 }
 
 /* ==================== 数据映射 ==================== */
