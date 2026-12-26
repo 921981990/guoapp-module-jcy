@@ -320,13 +320,21 @@ def main():
         "%s  %s\n" % (digest, zip_name)
     )
 
+    repo_field = os.environ.get("GITHUB_REPOSITORY", "")
+    if not repo_field and os.path.exists(INDEX):
+        try:
+            existing_index = json.load(open(INDEX, encoding="utf-8"))
+            if existing_index and isinstance(existing_index[0], dict):
+                repo_field = existing_index[0].get("repo", "")
+        except (json.JSONDecodeError, IndexError, KeyError, TypeError):
+            repo_field = ""
     index = [
         {
             "id": manifest["id"],
             "name": manifest["name"],
             "version": version,
             "description": manifest.get("description", ""),
-            "repo": os.environ.get("GITHUB_REPOSITORY", ""),
+            "repo": repo_field,
             "adult": bool(manifest.get("adult", False)),
         }
     ]

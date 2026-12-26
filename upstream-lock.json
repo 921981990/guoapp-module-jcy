@@ -2,7 +2,7 @@
   "repo": "muedsa/plugscape-plugin-jcy",
   "ref": "main",
   "commit": "8fe2b4e6e20a3c7ea4165bbacabb27df8cfa59a8",
-  "checked_at": "2026-12-25T12:10:29Z",
+  "checked_at": "2026-12-26T00:14:44Z",
   "files": {
     "src/consts.ts": "c951251493f357c9a579314ec4fe68128b31f5ba6d0b9e7a65b6293d04c094ab",
     "src/magic.ts": "03aafdb933e304ae023c7d71c1d1444bebe0e9a65b92315da1a32c0ef736ae9a",

@@ -7,8 +7,10 @@
 - 分类：站点 `type/listActive` 返回的动漫分类（空值由应用「全部」承担）
 - 目录：「全部」走 `home/recommend`（空结果回退 `video/modules` 聚合），其余分类走 `video/categoryList`，每页 20 条
 - 搜索：`video/search`
-- 详情：`video/detail` + `resolve/episodes`，剧集取首条线路（按 `video.player` 顺序）
+- 详情：`video/detail` + `resolve/episodes`，剧集取首条线路（按 `video.player` 顺序），并把同一集的所有线路代码记入缓存
 - 播放：`resolve/qualities` → `resolve/exchange`，跳过 VIP 档位，优先最高清晰度，`playlist.segments` 自动拼成内嵌 M3U8
+- 自动换线：当前线路失败（如 4205 该线路暂时无法播放）时，依次尝试其他 `code` 线路、同标题的其它作品条目
+- 封面：统一转 HTTPS，豆瓣 `imgN.doubanio.com` 归一为 `img9.doubanio.com`；`baseUrl` 设为 `https://news.qq.com` 作为封面 Referer，裸连各图床（新浪/腾讯/爱奇艺/百度/豆瓣等）不再 403；声明 `cover` 能力修复历史缓存封面
 - 协议：动态寻址 `/api/v1/resolve`、`bootstrap.jpg` 隐写密钥、V3 封包（MagicXOR/RC4/TEA/ChaCha20/Blowfish/自定义 Base64 + HMAC-SHA256）
 - 设备标识：每安装生成 `android-<16位hex>`，通过 `host.saveState` 持久化
 - 缓存：寻址域名 6h、引导密钥 12h、分类 6h；密钥请求遇到失败自动刷新一次 bootstrap

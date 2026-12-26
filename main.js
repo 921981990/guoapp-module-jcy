@@ -1005,6 +1005,14 @@ function absolutePic(pic) {
   return url;
 }
 
+function fixCoverUrl(pic) {
+  var url = absolutePic(pic);
+  if (!url) return "";
+  url = url.replace(/^http:\/\//i, "https://");
+  url = url.replace(/^(https:\/\/)img\d+\.doubanio\.com\//i, "$1img9.doubanio.com/");
+  return url;
+}
+
 function isAnimeSafe(raw) {
   if (!isRecord(raw)) return false;
   var category = trim(raw.categoryName);
@@ -1044,7 +1052,7 @@ function cardFromRaw(raw) {
   return {
     id: id,
     name: name,
-    pic: absolutePic(trim(item.coverUrl || item.posterUrl || "")),
+    pic: fixCoverUrl(item.coverUrl || item.posterUrl || ""),
     type: trim(item.categoryName || "动漫"),
     year: item.year && Number(item.year) > 0 ? String(item.year) : "",
     remarks: formatRemarks(item),
@@ -1256,10 +1264,23 @@ function buildChapters(videoId, episodes, players) {
   }
   if (chosen === null && groupKeys.length) chosen = groupKeys[0];
   if (chosen === null) return { code: "mp4", chapters: [] };
+  host.log("jcy 线路: " + groupKeys.join(",") + " 主线路: " + chosen);
   var list = groups[chosen];
   list.sort(function (a, b) {
     return (Number(a.episodeNum) || 0) - (Number(b.episodeNum) || 0);
   });
+  var codeList = [chosen].concat(groupKeys);
+  var episodesByCode = {};
+  for (var ci = 0; ci < groupKeys.length; ci++) {
+    var groupCode = groupKeys[ci];
+    var numbers = {};
+    var groupItems = groups[groupCode];
+    for (var gi = 0; gi < groupItems.length; gi++) {
+      var groupNum = Number(groupItems[gi].episodeNum) || gi + 1;
+      numbers[groupNum] = true;
+    }
+    episodesByCode[groupCode] = numbers;
+  }
   var chapters = [];
   for (var j = 0; j < list.length; j++) {
     var item = list[j];
@@ -1268,13 +1289,25 @@ function buildChapters(videoId, episodes, players) {
     var displayName = trim(item.displayName);
     var title = displayName || (episodeName ? "第" + episodeName + "集" : "第" + episodeNum + "集");
     var cid = host.chapterId(videoId, chosen + ":" + episodeNum);
+    var lineCandidates = [];
+    for (var li = 0; li < codeList.length; li++) {
+      var lineCode = codeList[li];
+      if (episodesByCode[lineCode] && episodesByCode[lineCode][episodeNum]) {
+        lineCandidates.push({ c: lineCode, e: episodeNum });
+      }
+    }
+    if (!lineCandidates.length) lineCandidates.push({ c: chosen, e: episodeNum });
     chapters.push({
       id: cid,
       source: host.source,
       title: title,
       currentEpisode: episodeNum
     });
-    writeCacheJson("jcy.cp." + cid, { v: videoId, c: chosen, e: episodeNum }, 7 * 24 * 3600 * 1000);
+    writeCacheJson(
+      "jcy.cp." + cid,
+      { v: videoId, c: chosen, e: episodeNum, lines: lineCandidates },
+      7 * 24 * 3600 * 1000
+    );
   }
   return { code: chosen, chapters: chapters };
 }
@@ -1295,7 +1328,7 @@ function detail(sourceId) {
     host.log("jcy 加载剧集失败: " + e.message);
   }
   var title = trim(video.title) || videoId;
-  var cover = absolutePic(trim(video.coverUrl || video.posterUrl || ""));
+  var cover = fixCoverUrl(video.coverUrl || video.posterUrl || "");
   var descParts = [];
   var description = trim(video.description);
   if (description) descParts.push(description);
@@ -1431,10 +1464,21 @@ function parseTask(task) {
   var cid = trim(chapter.id || "");
   var cached = cid ? readCacheJson("jcy.cp." + cid) : null;
   if (cached && cached.v) {
+    var ep = Number(cached.e) || 1;
+    var cachedLines = [];
+    if (Array.isArray(cached.lines)) {
+      for (var cl = 0; cl < cached.lines.length; cl++) {
+        var line = asRecord(cached.lines[cl]);
+        var lineCode = trim(line.c);
+        if (lineCode) cachedLines.push({ c: lineCode, e: Number(line.e) || ep });
+      }
+    }
+    if (!cachedLines.length) cachedLines.push({ c: text(cached.c) || "mp4", e: ep });
     return {
       videoId: text(cached.v),
       code: text(cached.c) || "mp4",
-      episodeNum: Number(cached.e) || 1
+      episodeNum: ep,
+      lines: cachedLines
     };
   }
   var parts = cid.split(":");
@@ -1454,17 +1498,20 @@ function parseTask(task) {
     if (dparts.length >= 2) videoId = dparts[1];
   }
   if (!videoId) throw new Error("缺少播放参数");
-  return { videoId: videoId, code: code, episodeNum: episodeNum };
+  return { videoId: videoId, code: code, episodeNum: episodeNum, lines: [{ c: code, e: episodeNum }] };
 }
 
-function resolveMedia(task) {
-  var info = parseTask(task);
-  var qualityResp = apiCall("/api/v1/app/client/resolve/qualities", {
-    videoId: info.videoId,
-    code: info.code,
-    episodeNum: info.episodeNum
+function resolveLine(videoId, code, episodeNum) {
+  var qualityEnvelope = apiCallRaw("/api/v1/app/client/resolve/qualities", {
+    videoId: videoId,
+    code: code,
+    episodeNum: episodeNum
   });
-  if (!qualityResp) throw new Error("获取清晰度列表失败");
+  var qualityResp =
+    qualityEnvelope && (qualityEnvelope.code === 200 || qualityEnvelope.success === true)
+      ? qualityEnvelope.data || {}
+      : null;
+  if (!qualityResp) return { ok: false, msg: (qualityEnvelope && (qualityEnvelope.msg || qualityEnvelope.message)) || "获取清晰度列表失败" };
   var exchangeToken = trim(qualityResp.exchangeToken);
   var qualities = asArray(qualityResp.qualities).map(asRecord);
   if (!qualities.length) qualities.push({ quality: "1080p", label: "超清", isVipOnly: false });
@@ -1477,16 +1524,16 @@ function resolveMedia(task) {
   var lastMessage = "";
   for (var i = 0; i < candidates.length && resolutions.length < 2; i++) {
     var q = candidates[i];
-    var ex = exchangeQuality(info.videoId, info.code, info.episodeNum, trim(q.quality), exchangeToken);
+    var ex = exchangeQuality(videoId, code, episodeNum, trim(q.quality), exchangeToken);
     if (!ex.ok && ex.code !== 4032 && resolutions.length > 0) {
       var refreshed = apiCall("/api/v1/app/client/resolve/qualities", {
-        videoId: info.videoId,
-        code: info.code,
-        episodeNum: info.episodeNum
+        videoId: videoId,
+        code: code,
+        episodeNum: episodeNum
       });
       if (refreshed && refreshed.exchangeToken) {
         exchangeToken = trim(refreshed.exchangeToken);
-        ex = exchangeQuality(info.videoId, info.code, info.episodeNum, trim(q.quality), exchangeToken);
+        ex = exchangeQuality(videoId, code, episodeNum, trim(q.quality), exchangeToken);
       }
     }
     if (ex.ok) {
@@ -1496,12 +1543,84 @@ function resolveMedia(task) {
     }
   }
   if (!resolutions.length) {
-    throw new Error(lastMessage ? "获取播放地址失败：" + lastMessage : "获取播放地址失败");
+    return { ok: false, msg: lastMessage || "获取播放地址失败" };
   }
   var best = resolutions[0];
   var media = { url: best.url, credentials: { userAgent: CFG.UA_API } };
   if (best.playlist) media.playlist = best.playlist;
-  return media;
+  return { ok: true, media: media };
+}
+
+function resolveMedia(task) {
+  var info = parseTask(task);
+  var candidates = [{ c: info.code, e: info.episodeNum }].concat(info.lines || []);
+  var tried = {};
+  var lastMessage = "";
+  for (var i = 0; i < candidates.length; i++) {
+    var line = candidates[i];
+    var key = line.c + ":" + line.e;
+    if (tried[key]) continue;
+    tried[key] = true;
+    var result = resolveLine(info.videoId, line.c, line.e);
+    if (result.ok) {
+      if (i > 0) host.log("jcy 自动换线成功: " + line.c);
+      return result.media;
+    }
+    if (result.msg) lastMessage = result.msg;
+    host.log("jcy 线路失败 " + line.c + ": " + (result.msg || ""));
+  }
+  var altTitle = trim(isRecord(task) ? task.dramaTitle : "");
+  if (altTitle) {
+    var alternates = findAlternateTitles(altTitle, info.videoId);
+    for (var ai = 0; ai < alternates.length; ai++) {
+      var alt = alternates[ai];
+      var altEpisodes = apiCall("/api/v1/app/client/resolve/episodes", { videoId: alt.id });
+      var episodes = asArray(altEpisodes && altEpisodes.episodes);
+      for (var ei = 0; ei < episodes.length; ei++) {
+        var ep = asRecord(episodes[ei]);
+        if ((Number(ep.episodeNum) || ei + 1) !== info.episodeNum) continue;
+        var epCode = trim(ep.code || "mp4");
+        var altKey = alt.id + ":" + epCode + ":" + info.episodeNum;
+        if (tried[altKey]) break;
+        tried[altKey] = true;
+        var altResult = resolveLine(alt.id, epCode, info.episodeNum);
+        if (altResult.ok) {
+          host.log("jcy 自动换源成功: " + alt.title + " (" + alt.id + "/" + epCode + ")");
+          return altResult.media;
+        }
+        if (altResult.msg) lastMessage = altResult.msg;
+        break;
+      }
+    }
+  }
+  throw new Error(lastMessage ? "获取播放地址失败：" + lastMessage : "获取播放地址失败");
+}
+
+function normalizeTitle(value) {
+  return trim(value).toLowerCase().replace(/\s+/g, "").replace(/[·・:：\-—_]/g, "");
+}
+
+function findAlternateTitles(title, currentId) {
+  var key = normalizeTitle(title);
+  if (!key) return [];
+  var data = apiCall("/api/v1/app/client/video/search", {
+    keyword: title,
+    pageIndex: 1,
+    pageSize: CFG.PAGE_SIZE
+  });
+  if (!data) return [];
+  var out = [];
+  var videos = asArray(data.videos);
+  for (var i = 0; i < videos.length && out.length < 4; i++) {
+    var item = asRecord(videos[i]);
+    var id = trim(item.id !== undefined && item.id !== null && item.id !== "" ? item.id : item.videoId);
+    var name = trim(item.title || item.videoName || "");
+    if (!id || id === currentId) continue;
+    var candidate = normalizeTitle(name);
+    if (candidate !== key && candidate.indexOf(key) < 0 && key.indexOf(candidate) < 0) continue;
+    out.push({ id: id, title: name });
+  }
+  return out;
 }
 
 module.exports = {
@@ -1510,5 +1629,9 @@ module.exports = {
   catalogPage: catalogPage,
   search: search,
   detail: detail,
-  resolveMedia: resolveMedia
+  resolveMedia: resolveMedia,
+  coverAddress: function (drama, sourceId) {
+    var value = isRecord(drama) ? drama.cover || drama.coverUrl || "" : drama;
+    return fixCoverUrl(value);
+  }
 };

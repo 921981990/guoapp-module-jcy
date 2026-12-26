@@ -1,7 +1,7 @@
 {
   "id": "jcy",
   "name": "囧次元",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "囧次元动漫源，MagicSDK V3 协议，移植自 muedsa/plugscape-plugin-jcy",
   "runtime": "js",
   "api": 2,
@@ -15,6 +15,7 @@
     "43.162.187.126",
     "42.194.164.97"
   ],
+  "baseUrl": "https://news.qq.com",
   "dynamicHosts": {
     "mode": "script",
     "max": 8,
@@ -24,7 +25,8 @@
     "囧次元动漫"
   ],
   "capabilities": [
-    "search"
+    "search",
+    "cover"
   ],
   "allowEmptyCatalog": true
 }
