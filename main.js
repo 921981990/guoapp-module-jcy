@@ -60,8 +60,7 @@ var KV = {
   DID: "jcy.v1.did",
   HOSTS: "jcy.v1.hosts",
   BOOT: "jcy.v1.boot",
-  CATS: "jcy.v1.cats",
-  BF: "jcy.v1.bf"
+  CATS: "jcy.v1.cats"
 };
 
 var state = {
@@ -73,7 +72,7 @@ var state = {
   secretsLoaded: false,
   deviceId: "",
   categories: null,
-  bfTable: null,
+  bfScheduleCache: null,
   lastRefreshAt: 0
 };
 
@@ -572,7 +571,13 @@ function validateBlowfish(data, key) {
 
 function magicBlowfishDecrypt(data, key) {
   validateBlowfish(data, key);
-  return decryptBlowfishData(data, expandBlowfishSchedule(key));
+  // Chunked payloads decrypt many blocks with the same key; expanding the
+  // Blowfish schedule (521 block encryptions) per chunk dominates the cost.
+  var keyHex = hexOf(key);
+  if (!state.bfScheduleCache || state.bfScheduleCache.keyHex !== keyHex) {
+    state.bfScheduleCache = { keyHex: keyHex, schedule: expandBlowfishSchedule(key) };
+  }
+  return decryptBlowfishData(data, state.bfScheduleCache.schedule);
 }
 
 var WIRE_MASK_LABEL = toBytes("wire-code-mask");
@@ -607,11 +612,18 @@ function v3Encrypt(secret, plainBytes) {
 }
 
 function decryptAlgo(algo, data, key) {
+  if (algo === 130) return magicBase64Decode(data);
+  if (!key || key.length === 0) throw new Error("V3 key missing");
   if (algo === 228) return magicXorDecrypt(data, key);
   if (algo === 25) return magicRc4(data, key);
-  if (algo === 130) return magicBase64Decode(data);
-  if (algo === 154) return magicTeaDecrypt(data, key);
-  if (algo === 59) return magicChaCha20(data, key);
+  if (algo === 154) {
+    if (key.length < 16 || data.length % 8 !== 0) throw new Error("bad TEA key/data");
+    return magicTeaDecrypt(data, key);
+  }
+  if (algo === 59) {
+    if (key.length < 44) throw new Error("bad ChaCha key");
+    return magicChaCha20(data, key);
+  }
   if (algo === 117) return magicBlowfishDecrypt(data, key);
   throw new Error("unknown cipher 0x" + algo.toString(16));
 }
@@ -627,25 +639,39 @@ function v3Decrypt(secret, payload) {
   var chunked = (body[1] & 1) !== 0;
   var slotBe = body.subarray(2, 10);
   var obfuscatedLength = body[10];
+  if (obfuscatedLength < 2 || 13 + obfuscatedLength > body.length) {
+    throw new Error("bad V3 header");
+  }
   var obfuscated = body.subarray(11, 11 + obfuscatedLength);
   var wireMask = hmacSha256(secretBytes, concatBytes([slotBe, WIRE_MASK_LABEL]));
   var algorithmCount = obfuscated[0];
+  if (algorithmCount < 1 || algorithmCount > obfuscatedLength - 1) {
+    throw new Error("bad V3 algorithm count");
+  }
   var algorithms = [];
   var index;
   for (index = 1; index < obfuscatedLength && algorithms.length < algorithmCount; index++) {
     algorithms.push(obfuscated[index] ^ wireMask[(index - 1) & 31]);
   }
   var keyLength = readU16BE(body, 11 + obfuscatedLength);
+  if (13 + obfuscatedLength + keyLength > body.length) {
+    throw new Error("bad V3 key length");
+  }
   var keyBytes = body.subarray(13 + obfuscatedLength, 13 + obfuscatedLength + keyLength);
   var keys = [];
   var position = 0;
   while (position + 2 <= keyBytes.length && keys.length < algorithmCount) {
     var currentLength = readU16BE(keyBytes, position);
     position += 2;
+    if (position + currentLength > keyBytes.length) {
+      throw new Error("bad V3 key entry");
+    }
     keys.push(keyBytes.subarray(position, position + currentLength));
     position += currentLength;
   }
+  if (keys.length !== algorithmCount) throw new Error("V3 key missing");
   var ciphertext = body.subarray(13 + obfuscatedLength + keyLength);
+  if (ciphertext.length === 0) throw new Error("empty V3 ciphertext");
 
   function decryptBuffer(buffer) {
     var current = buffer;
@@ -670,6 +696,9 @@ function v3Decrypt(secret, payload) {
     throw new Error("bad ECSM magic");
   }
   var chunkCount = readU32BE(ciphertext, 8);
+  if (chunkCount < 1 || chunkCount > 100000 || 12 + chunkCount * 4 > ciphertext.length) {
+    throw new Error("bad ECSM chunk count");
+  }
   var parts = [];
   var offset = 12;
   for (var chunk = 0; chunk < chunkCount; chunk++) {
@@ -771,10 +800,35 @@ function decryptBootstrapJpeg(jpegBytes, nowSec) {
   return null;
 }
 
+function isPublicHostName(hostName) {
+  var name = trim(hostName).toLowerCase();
+  if (!name || name === "localhost") return false;
+  if (/\.(local|internal|lan|home)$/.test(name)) return false;
+  var ipv4 = name.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    var a = Number(ipv4[1]);
+    var b = Number(ipv4[2]);
+    if (a > 255 || b > 255 || Number(ipv4[3]) > 255 || Number(ipv4[4]) > 255) return false;
+    // Reject loopback, private, link-local, CGNAT, multicast and reserved
+    // ranges: address resolution must never point the module at the LAN.
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    return true;
+  }
+  return /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(name);
+}
+
 function endpointToBase(raw) {
   if (typeof raw === "string") {
     var clean = trim(raw).replace(/\/+$/, "");
-    return /^https?:\/\//i.test(clean) ? clean : "";
+    var match = clean.match(/^(https?):\/\/([^\/@\s:?#]+)(?::(\d{1,5}))?(\/[^^\s]*)?$/i);
+    if (!match || !isPublicHostName(match[2])) return "";
+    var stringPort = match[3] ? Number(match[3]) : 0;
+    if (stringPort > 65535) return "";
+    return clean;
   }
   if (!isRecord(raw)) return "";
   if (typeof raw.url === "string") return endpointToBase(raw.url);
@@ -782,8 +836,15 @@ function endpointToBase(raw) {
   if (protocol !== "http" && protocol !== "https") return "";
   var hostValue = trim(raw.host !== undefined && raw.host !== null ? raw.host : raw.ip);
   if (!hostValue) return "";
-  var hostOnly = hostValue.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  var hostOnly = hostValue
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .replace(/:\d+$/, "");
+  if (!isPublicHostName(hostOnly)) return "";
   var port = Number(raw.port);
+  if (raw.port !== undefined && raw.port !== null && raw.port !== "") {
+    if (!isFinite(port) || Math.floor(port) !== port || port < 1 || port > 65535) return "";
+  }
   var includePort =
     isFinite(port) &&
     port > 0 &&
@@ -819,7 +880,7 @@ function withDefaultHosts(hosts) {
   for (var i = 0; i < all.length; i++) {
     if (all[i] && out.indexOf(all[i]) < 0) out.push(all[i]);
   }
-  return out;
+  return out.slice(0, 8);
 }
 
 function resolveHosts() {
@@ -843,7 +904,7 @@ function resolveHosts() {
       var list = endpoints.polyvision;
       if (!Array.isArray(list)) continue;
       var out = [];
-      for (var j = 0; j < list.length; j++) {
+      for (var j = 0; j < list.length && out.length < 6; j++) {
         var base = endpointToBase(list[j]);
         if (base && out.indexOf(base) < 0) out.push(base);
       }
@@ -869,8 +930,9 @@ function getHosts() {
   var cached = readCacheJson(KV.HOSTS);
   if (Array.isArray(cached)) {
     var out = [];
-    for (var i = 0; i < cached.length; i++) {
-      if (typeof cached[i] === "string" && /^https?:\/\//i.test(cached[i])) out.push(cached[i]);
+    for (var i = 0; i < cached.length && out.length < 6; i++) {
+      var base = endpointToBase(cached[i]);
+      if (base) out.push(base);
     }
     if (out.length > 0) {
       state.hosts = withDefaultHosts(out);
@@ -1033,8 +1095,9 @@ function apiCall(path, payload) {
 
 function absolutePic(pic) {
   var url = trim(pic);
-  if (!url) return "";
-  if (url.indexOf("//") === 0) return "https:" + url;
+  if (!url || /[\s\u0000-\u001f]/.test(url)) return "";
+  if (url.indexOf("//") === 0) url = "https:" + url;
+  if (!/^https?:\/\/[^\/@\s]+/i.test(url)) return "";
   return url;
 }
 
@@ -1191,6 +1254,18 @@ function validCategory(category) {
   }
   if (list) {
     for (var i = 0; i < list.length; i++) if (list[i].id === value) return true;
+    // The cached list may predate a newly added category; refresh once
+    // before rejecting an otherwise well-formed category id.
+    if (/^\d{15,20}$/.test(value)) {
+      var fresh = loadCategories(true);
+      for (var j = 0; j < fresh.length; j++) if (fresh[j].id === value) return true;
+      var fallbackOnly = fresh.every(function (item) {
+        return Object.keys(CFG.DEFAULT_CAT_MAP).some(function (title) {
+          return CFG.DEFAULT_CAT_MAP[title] === item.id;
+        });
+      });
+      if (fallbackOnly) return true;
+    }
     return false;
   }
   return /^\d{15,20}$/.test(value);
@@ -1298,12 +1373,10 @@ function buildChapters(videoId, episodes, players) {
   if (chosen === null && groupKeys.length) chosen = groupKeys[0];
   if (chosen === null) return { code: "mp4", chapters: [] };
   host.log("jcy 线路: " + groupKeys.join(",") + " 主线路: " + chosen);
-  var list = groups[chosen];
-  list.sort(function (a, b) {
-    return (Number(a.episodeNum) || 0) - (Number(b.episodeNum) || 0);
-  });
   var codeList = [chosen].concat(groupKeys);
   var episodesByCode = {};
+  var episodeInfo = {};
+  var episodeNumbers = [];
   for (var ci = 0; ci < groupKeys.length; ci++) {
     var groupCode = groupKeys[ci];
     var numbers = {};
@@ -1311,13 +1384,21 @@ function buildChapters(videoId, episodes, players) {
     for (var gi = 0; gi < groupItems.length; gi++) {
       var groupNum = Number(groupItems[gi].episodeNum) || gi + 1;
       numbers[groupNum] = true;
+      if (!episodeInfo[groupNum]) {
+        episodeInfo[groupNum] = groupItems[gi];
+        episodeNumbers.push(groupNum);
+      } else if (groupCode === chosen) {
+        episodeInfo[groupNum] = groupItems[gi];
+      }
     }
     episodesByCode[groupCode] = numbers;
   }
+  episodeNumbers.sort(function (a, b) { return a - b; });
   var chapters = [];
-  for (var j = 0; j < list.length; j++) {
-    var item = list[j];
-    var episodeNum = Number(item.episodeNum) || j + 1;
+  var chapterCache = {};
+  for (var j = 0; j < episodeNumbers.length; j++) {
+    var episodeNum = episodeNumbers[j];
+    var item = episodeInfo[episodeNum];
     var episodeName = trim(item.episodeName);
     var displayName = trim(item.displayName);
     var title = displayName || (episodeName ? "第" + episodeName + "集" : "第" + episodeNum + "集");
@@ -1326,7 +1407,11 @@ function buildChapters(videoId, episodes, players) {
     for (var li = 0; li < codeList.length; li++) {
       var lineCode = codeList[li];
       if (episodesByCode[lineCode] && episodesByCode[lineCode][episodeNum]) {
-        lineCandidates.push({ c: lineCode, e: episodeNum });
+        var duplicate = false;
+        for (var di = 0; di < lineCandidates.length; di++) {
+          if (lineCandidates[di].c === lineCode) duplicate = true;
+        }
+        if (!duplicate) lineCandidates.push({ c: lineCode, e: episodeNum });
       }
     }
     if (!lineCandidates.length) lineCandidates.push({ c: chosen, e: episodeNum });
@@ -1336,12 +1421,10 @@ function buildChapters(videoId, episodes, players) {
       title: title,
       currentEpisode: episodeNum
     });
-    writeCacheJson(
-      "jcy.cp." + cid,
-      { v: videoId, c: chosen, e: episodeNum, lines: lineCandidates },
-      7 * 24 * 3600 * 1000
-    );
+    chapterCache[cid] = { v: videoId, c: chosen, e: episodeNum, lines: lineCandidates };
   }
+  // One cache entry per video instead of one write per episode.
+  writeCacheJson("jcy.cpv." + videoId, chapterCache, 7 * 24 * 3600 * 1000);
   return { code: chosen, chapters: chapters };
 }
 
@@ -1354,6 +1437,7 @@ function detail(sourceId) {
   if (!isRecord(detailResp.video) || Object.keys(video).length === 0) {
     throw new Error("未找到该作品");
   }
+  if (!isAnimeSafe(video)) throw new Error("未找到该作品");
   var episodeResp = null;
   try {
     episodeResp = apiCall("/api/v1/app/client/resolve/episodes", { videoId: videoId });
@@ -1433,12 +1517,24 @@ function buildPlaylist(playlist) {
   var pl = asRecord(playlist);
   var segments = asArray(pl.segments);
   if (!segments.length) return null;
+  function cleanUrl(value) {
+    var url = trim(value);
+    if (!url || /[\s\u0000-\u001f"']/.test(url)) return "";
+    return /^https?:\/\/[^\/@\s]+/i.test(url) ? url : "";
+  }
+  var validSegments = [];
   var maxDuration = 1;
   var i;
   for (i = 0; i < segments.length; i++) {
-    var duration = Number(asRecord(segments[i]).duration || 0);
+    var segment = asRecord(segments[i]);
+    var url = cleanUrl(segment.url);
+    if (!url) continue;
+    var duration = Number(segment.duration || 0);
+    if (!isFinite(duration) || duration < 0) duration = 0;
     if (duration > maxDuration) maxDuration = Math.ceil(duration);
+    validSegments.push({ url: url, duration: duration });
   }
+  if (!validSegments.length) return null;
   var lines = [
     "#EXTM3U",
     "#EXT-X-VERSION:3",
@@ -1446,20 +1542,21 @@ function buildPlaylist(playlist) {
     "#EXT-X-MEDIA-SEQUENCE:0"
   ];
   var key = asRecord(pl.key);
-  if (key.uri) {
-    var keyLine = "#EXT-X-KEY:METHOD=" + (text(key.method) || "AES-128") + ',URI="' + text(key.uri) + '"';
-    if (key.iv) keyLine += ",IV=" + text(key.iv);
+  var keyUri = cleanUrl(key.uri);
+  if (keyUri) {
+    var method = trim(key.method).toUpperCase();
+    if (!/^[A-Z0-9-]+$/.test(method)) method = "AES-128";
+    var keyLine = "#EXT-X-KEY:METHOD=" + method + ',URI="' + keyUri + '"';
+    var iv = trim(key.iv);
+    if (/^(0x)?[0-9a-fA-F]+$/.test(iv)) keyLine += ",IV=" + iv;
     lines.push(keyLine);
   }
-  for (i = 0; i < segments.length; i++) {
-    var segment = asRecord(segments[i]);
-    if (!segment.url) continue;
-    lines.push("#EXTINF:" + Number(segment.duration || 0).toFixed(3) + ",");
-    lines.push(text(segment.url));
+  for (i = 0; i < validSegments.length; i++) {
+    lines.push("#EXTINF:" + validSegments[i].duration.toFixed(3) + ",");
+    lines.push(validSegments[i].url);
   }
   lines.push("#EXT-X-ENDLIST");
-  var firstUrl = text(asRecord(segments[0]).url);
-  return { url: firstUrl, playlist: lines.join("\n") };
+  return { url: validSegments[0].url, playlist: lines.join("\n") };
 }
 
 function exchangeQuality(videoId, code, episodeNum, quality, exchangeToken) {
@@ -1495,7 +1592,13 @@ function parseTask(task) {
   var t = isRecord(task) ? task : {};
   var chapter = asRecord(t.chapter);
   var cid = trim(chapter.id || "");
-  var cached = cid ? readCacheJson("jcy.cp." + cid) : null;
+  var cached = null;
+  var cidParts = cid.split(":");
+  if (cidParts.length >= 2 && cidParts[1]) {
+    var perVideo = readCacheJson("jcy.cpv." + cidParts[1]);
+    if (isRecord(perVideo) && isRecord(perVideo[cid])) cached = perVideo[cid];
+  }
+  if (!cached && cid) cached = readCacheJson("jcy.cp." + cid);
   if (cached && cached.v) {
     var ep = Number(cached.e) || 1;
     var cachedLines = [];
@@ -1555,10 +1658,12 @@ function resolveLine(videoId, code, episodeNum) {
   var candidates = free.length ? free : qualities;
   var resolutions = [];
   var lastMessage = "";
-  for (var i = 0; i < candidates.length && resolutions.length < 2; i++) {
+  var tokenRefreshed = false;
+  for (var i = 0; i < candidates.length && resolutions.length < 1; i++) {
     var q = candidates[i];
     var ex = exchangeQuality(videoId, code, episodeNum, trim(q.quality), exchangeToken);
-    if (!ex.ok && ex.code !== 4032 && resolutions.length > 0) {
+    if (!ex.ok && ex.code !== 4032 && !tokenRefreshed) {
+      tokenRefreshed = true;
       var refreshed = apiCall("/api/v1/app/client/resolve/qualities", {
         videoId: videoId,
         code: code,
@@ -1648,7 +1753,7 @@ function findAlternateTitles(title, currentId) {
     var item = asRecord(videos[i]);
     var id = trim(item.id !== undefined && item.id !== null && item.id !== "" ? item.id : item.videoId);
     var name = trim(item.title || item.videoName || "");
-    if (!id || id === currentId) continue;
+    if (!id || id === currentId || !isAnimeSafe(item)) continue;
     var candidate = normalizeTitle(name);
     if (candidate !== key && candidate.indexOf(key) < 0 && key.indexOf(candidate) < 0) continue;
     out.push({ id: id, title: name });
