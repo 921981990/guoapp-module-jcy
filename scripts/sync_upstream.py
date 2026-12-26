@@ -6,11 +6,13 @@ Only stdlib. Run from anywhere: python3 scripts/sync_upstream.py
 import base64
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -59,9 +61,10 @@ def gh_get(url):
         return json.load(response)
 
 
-def fetch_file(path):
+def fetch_file(path, ref=REF):
     payload = gh_get(
-        "https://api.github.com/repos/%s/contents/%s?ref=%s" % (REPO, path, REF)
+        "https://api.github.com/repos/%s/contents/%s?ref=%s"
+        % (REPO, urllib.parse.quote(path), urllib.parse.quote(ref, safe=""))
     )
     return base64.b64decode(payload["content"]).decode("utf-8")
 
@@ -98,7 +101,7 @@ def grab_array(src, name):
     )
     if not match:
         raise RuntimeError("missing array constant " + name)
-    return re.findall(r'"([^"]+)"', match.group(1))
+    return [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', match.group(1))]
 
 
 def grab_regex(src, name):
@@ -107,7 +110,9 @@ def grab_regex(src, name):
     )
     if not match:
         raise RuntimeError("missing regex constant " + name)
-    return match.group(1)
+    # Strip stateful flags: main.js reuses these regexes with .test(),
+    # where /g or /y would make results alternate between calls.
+    return re.sub(r"/[a-z]*$", lambda m: "/" + m.group(0)[1:].replace("g", "").replace("y", ""), match.group(1))
 
 
 def grab_map(src, name):
@@ -117,7 +122,8 @@ def grab_map(src, name):
     if not match:
         raise RuntimeError("missing map constant " + name)
     pairs = re.findall(
-        r'([A-Za-z0-9_\u4e00-\u9fff]+)\s*:\s*"([^"]+)"', match.group(1)
+        r'"?([A-Za-z0-9_\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+)"?\s*:\s*"([^"]+)"',
+        match.group(1),
     )
     return pairs
 
@@ -206,10 +212,56 @@ def sha256_text(text):
 
 
 def bump_patch(version):
-    parts = version.split(".")
+    parts = str(version).split(".")
     if len(parts) != 3 or not all(p.isdigit() for p in parts):
-        return version
+        raise RuntimeError("cannot bump non-semver version %r" % (version,))
     return "%s.%s.%d" % (parts[0], parts[1], int(parts[2]) + 1)
+
+
+def validate_consts(consts):
+    for name in ("APP_ID", "ADDR_APP_ID", "DEFAULT_MASTER_SECRET",
+                 "DEFAULT_SIGN_SECRET", "UA_API", "DEFAULT_CATEGORY_ID"):
+        if not consts[name]:
+            raise RuntimeError("empty string constant " + name)
+    for name in ("ADDR_NODES", "DEFAULT_HOSTS"):
+        if not consts[name] or not all(
+            re.match(r"^https?://[^/\s]+", url) for url in consts[name]
+        ):
+            raise RuntimeError("invalid URL list constant " + name)
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", consts["BOOT_ROOT_KEY_HEX"]):
+        raise RuntimeError("BOOT_ROOT_KEY_HEX is not 32 bytes of hex")
+    for name, value in consts.items():
+        if isinstance(value, int) and value <= 0:
+            raise RuntimeError("non-positive number constant " + name)
+    if not consts["DEFAULT_CAT_MAP"]:
+        raise RuntimeError("DEFAULT_CAT_MAP parsed as empty")
+
+
+def read_text_if_exists(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def write_atomic(path, data):
+    tmp = path + ".tmp"
+    mode = "wb" if isinstance(data, bytes) else "w"
+    with open(tmp, mode) as handle:
+        handle.write(data)
+    os.replace(tmp, path)
+
+
+def build_zip_bytes(manifest_text, main_text):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text_value in (("manifest.json", manifest_text),
+                                 ("main.js", main_text)):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, text_value.encode("utf-8"))
+    return buffer.getvalue()
 
 
 def host_from_url(url):
@@ -224,12 +276,29 @@ def set_output(key, value):
             handle.write("%s=%s\n" % (key, str(value).lower() if isinstance(value, bool) else value))
 
 
-def main():
-    consts_src = fetch_file("src/consts.ts")
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    force_bump = "--bump-version" in argv
+    ack_protocol = "--ack-protocol" in argv
+    unknown = [a for a in argv if a not in ("--bump-version", "--ack-protocol")]
+    if unknown:
+        raise RuntimeError("unknown arguments: %s" % ", ".join(unknown))
+
+    # Fetch everything first, pinned to one upstream commit, so a failure
+    # or a mid-run upstream push cannot leave half-written local files.
+    commit = fetch_commit()
+    consts_src = fetch_file("src/consts.ts", commit)
     consts = parse_consts(consts_src)
+    validate_consts(consts)
+    upstream_texts = {"src/consts.ts": consts_src}
+    for path in PROTOCOL_FILES:
+        if path not in upstream_texts:
+            upstream_texts[path] = fetch_file(path, commit)
     block = build_block(consts)
 
-    main_src = open(MAIN_JS, encoding="utf-8").read()
+    main_src = read_text_if_exists(MAIN_JS)
+    if main_src is None:
+        raise RuntimeError("main.js missing")
     pattern = re.compile(
         r"// >>> SYNC CONSTANTS START.*?// <<< SYNC CONSTANTS END", re.S
     )
@@ -238,7 +307,8 @@ def main():
         raise RuntimeError("main.js missing SYNC CONSTANTS markers")
     constants_changed = updated_main != main_src
 
-    manifest = json.load(open(MANIFEST, encoding="utf-8"))
+    manifest_text = read_text_if_exists(MANIFEST)
+    manifest = json.loads(manifest_text) if manifest_text else {}
     hosts = list(manifest.get("hosts", []))
     for url in consts["ADDR_NODES"] + consts["DEFAULT_HOSTS"]:
         host = host_from_url(url)
@@ -248,47 +318,81 @@ def main():
     if hosts_changed:
         manifest["hosts"] = hosts
 
+    old_index_version = None
+    repo_field = os.environ.get("GITHUB_REPOSITORY", "")
+    index_text = read_text_if_exists(INDEX)
+    if index_text:
+        try:
+            existing_index = json.loads(index_text)
+            if existing_index and isinstance(existing_index[0], dict):
+                old_index_version = existing_index[0].get("version")
+                if not repo_field:
+                    repo_field = existing_index[0].get("repo", "")
+        except (json.JSONDecodeError, IndexError, KeyError, TypeError):
+            pass
+
     version_bumped = False
-    if constants_changed or hosts_changed:
+    bumped_in_script = False
+    if constants_changed or hosts_changed or force_bump:
         manifest["version"] = bump_patch(manifest.get("version", "1.0.0"))
         version_bumped = True
-        open(MANIFEST, "w", encoding="utf-8").write(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-        )
+        bumped_in_script = True
+    elif old_index_version and old_index_version != manifest.get("version"):
+        # Version was bumped by hand; treat this run as its release.
+        version_bumped = True
+    version = manifest.get("version", "1.0.0")
+    new_manifest_text = (
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        if (hosts_changed or bumped_in_script)
+        else manifest_text
+    )
 
-    hashes = {}
-    changed_ported = []
     old_lock = {}
-    if os.path.exists(LOCK):
+    lock_text = read_text_if_exists(LOCK)
+    if lock_text is not None:
         try:
-            old_lock = json.load(open(LOCK, encoding="utf-8"))
-        except json.JSONDecodeError:
-            old_lock = {}
+            old_lock = json.loads(lock_text)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("upstream-lock.json is not valid JSON: %s" % error)
     old_files = old_lock.get("files", {})
+    old_pending = old_lock.get("pending_protocol_files", {}) or {}
+    hashes = {}
+    pending = {}
     for path in PROTOCOL_FILES:
-        text_value = consts_src if path == "src/consts.ts" else fetch_file(path)
-        digest = sha256_text(text_value)
+        digest = sha256_text(upstream_texts[path])
+        baseline = old_files.get(path)
+        if path in PORTED_FILES and baseline is not None and not ack_protocol:
+            if digest != baseline:
+                # Keep the old baseline until a human acknowledges the
+                # drift with --ack-protocol, so the reminder cannot be
+                # lost by a failed issue step or a premature close.
+                hashes[path] = baseline
+                pending[path] = digest
+                continue
         hashes[path] = digest
-        if path in PORTED_FILES and old_files.get(path) not in (None, digest):
-            changed_ported.append(path)
+    changed_ported = sorted(pending)
 
-    commit = fetch_commit()
     lock = {
         "repo": REPO,
         "ref": REF,
         "commit": commit,
-        "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime(
+        "checked_at": old_lock.get("checked_at")
+        if (
+            old_lock.get("commit") == commit
+            and old_files == hashes
+            and old_pending == pending
+            and old_lock.get("checked_at")
+        )
+        else datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         ),
         "files": hashes,
     }
-    open(LOCK, "w", encoding="utf-8").write(
-        json.dumps(lock, ensure_ascii=False, indent=2) + "\n"
-    )
+    if pending:
+        lock["pending_protocol_files"] = pending
+    new_lock_text = json.dumps(lock, ensure_ascii=False, indent=2) + "\n"
 
-    if version_bumped:
-        open(MAIN_JS, "w", encoding="utf-8").write(updated_main)
-
+    report_text = None
     if changed_ported:
         lines = [
             "# 上游协议文件变更",
@@ -301,33 +405,12 @@ def main():
         lines += [
             "",
             "常量与清单已自动同步；协议代码变更不会自动合并。",
-            "复核通过后请更新 `upstream-lock.json` 对应哈希。",
+            "复核并完成移植后，运行 `python3 scripts/sync_upstream.py --ack-protocol`",
+            "确认接受新哈希，否则后续同步会继续提醒。",
             "",
         ]
-        open(REPORT, "w", encoding="utf-8").write("\n".join(lines))
-    elif os.path.exists(REPORT):
-        os.remove(REPORT)
+        report_text = "\n".join(lines)
 
-    os.makedirs(DIST, exist_ok=True)
-    version = manifest.get("version", "1.0.0")
-    zip_name = "jcy-%s.zip" % version
-    zip_path = os.path.join(DIST, zip_name)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(MANIFEST, "manifest.json")
-        archive.write(MAIN_JS, "main.js")
-    digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
-    open(os.path.join(DIST, "SHA256SUMS"), "w", encoding="utf-8").write(
-        "%s  %s\n" % (digest, zip_name)
-    )
-
-    repo_field = os.environ.get("GITHUB_REPOSITORY", "")
-    if not repo_field and os.path.exists(INDEX):
-        try:
-            existing_index = json.load(open(INDEX, encoding="utf-8"))
-            if existing_index and isinstance(existing_index[0], dict):
-                repo_field = existing_index[0].get("repo", "")
-        except (json.JSONDecodeError, IndexError, KeyError, TypeError):
-            repo_field = ""
     index = [
         {
             "id": manifest["id"],
@@ -338,11 +421,54 @@ def main():
             "adult": bool(manifest.get("adult", False)),
         }
     ]
-    open(INDEX, "w", encoding="utf-8").write(
-        json.dumps(index, ensure_ascii=False, indent=2) + "\n"
+    new_index_text = json.dumps(index, ensure_ascii=False, indent=2) + "\n"
+
+    zip_name = "jcy-%s.zip" % version
+    zip_path = os.path.join(DIST, zip_name)
+    zip_bytes = build_zip_bytes(new_manifest_text, updated_main)
+    digest = hashlib.sha256(zip_bytes).hexdigest()
+    sha_text = "%s  %s\n" % (digest, zip_name)
+    old_zip_bytes = None
+    if os.path.exists(zip_path):
+        with open(zip_path, "rb") as handle:
+            old_zip_bytes = handle.read()
+    stale_zips = []
+    if os.path.isdir(DIST):
+        for name in os.listdir(DIST):
+            if name.startswith("jcy-") and name.endswith(".zip") and name != zip_name:
+                stale_zips.append(os.path.join(DIST, name))
+
+    outputs = [
+        (MAIN_JS, updated_main, main_src),
+        (MANIFEST, new_manifest_text, manifest_text),
+        (LOCK, new_lock_text, lock_text),
+        (INDEX, new_index_text, index_text),
+        (REPORT, report_text, read_text_if_exists(REPORT)),
+        (os.path.join(DIST, "SHA256SUMS"), sha_text,
+         read_text_if_exists(os.path.join(DIST, "SHA256SUMS"))),
+    ]
+    changed = (
+        any(new != old for _, new, old in outputs)
+        or old_zip_bytes != zip_bytes
+        or bool(stale_zips)
+        or bool(changed_ported)
     )
 
-    set_output("changed", constants_changed or hosts_changed or bool(changed_ported))
+    # Write phase: everything above is computed, so failures here are
+    # limited to local I/O. Each file is replaced atomically.
+    os.makedirs(DIST, exist_ok=True)
+    for path, new, old in outputs:
+        if new is None:
+            if old is not None and os.path.exists(path):
+                os.remove(path)
+        elif new != old:
+            write_atomic(path, new)
+    if old_zip_bytes != zip_bytes:
+        write_atomic(zip_path, zip_bytes)
+    for stale in stale_zips:
+        os.remove(stale)
+
+    set_output("changed", changed)
     set_output("constants_changed", constants_changed)
     set_output("hosts_changed", hosts_changed)
     set_output("version_bumped", version_bumped)
