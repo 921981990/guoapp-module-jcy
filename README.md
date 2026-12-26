@@ -40,7 +40,11 @@ python3 scripts/sync_upstream.py   # 同时生成 dist/jcy-<版本>.zip
 3. 版本号 patch +1，重新打 zip、写 `dist/SHA256SUMS`、更新 `index.json`。
 4. 记录上游 commit 与 14 个协议参考文件的 sha256 到 `upstream-lock.json`。若 `magic.ts`、`bootstrap.ts`、`api.ts` 等移植参考文件发生变化，工作流会创建 issue，提示人工复核 `main.js` 对应实现（常量与打包仍自动完成）。
 
-有变化会提交到默认分支；版本号变化时自动创建 `v<版本>` Release 并上传 zip。
+有变化会提交到默认分支（包括 `dist/` 里的 zip）；版本号变化时自动创建 `v<版本>` Release 并上传 zip。
+
+协议文件漂移时，旧哈希会保留在 `upstream-lock.json` 的 `files` 里，新哈希记在 `pending_protocol_files`，后续同步会持续提醒。人工复核并完成移植后，手动触发 workflow 并勾选 `ack_protocol`（或本地运行 `python3 scripts/sync_upstream.py --ack-protocol`）确认接受新哈希。
+
+手动修改 `main.js` 后要发布时，手动触发 workflow 并勾选 `release`，会强制 patch 版本 +1、打包并创建 Release；也可以先手动改 `manifest.json` 的版本号，再触发一次普通同步。
 
 ## 运行时同步
 
@@ -51,7 +55,7 @@ python3 scripts/sync_upstream.py   # 同时生成 dist/jcy-<版本>.zip
 
 | 文件 | 说明 |
 | --- | --- |
-| `manifest.json` | 模块清单（`api: 2`、动态域名、search 能力） |
+| `manifest.json` | 模块清单（`api: 2`、动态域名、search/cover 能力） |
 | `main.js` | 模块实现，单文件、同步函数 |
 | `scripts/sync_upstream.py` | 上游常量同步、协议文件漂移检测、打包 |
 | `.github/workflows/sync-upstream.yml` | 定时/手动自动同步与发布 |
