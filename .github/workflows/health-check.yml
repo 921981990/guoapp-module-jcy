@@ -25,6 +25,10 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Random delay (scheduled runs only)
+        if: github.event_name == 'schedule'
+        run: sleep $((RANDOM % 1800))
+
       - name: Check 囧次元 version on jcy555.com
         id: version
         run: |
