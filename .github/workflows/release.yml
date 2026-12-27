@@ -59,11 +59,11 @@ jobs:
         run: |
           version="${{ steps.pkg.outputs.version }}"
           sha=$(python3 -c 'import json;print(json.load(open("release.json"))["sha256"])')
-          notes="jcy-${version}.zip SHA-256: \`${sha}\`"
+          notes="囧次元-${version}.zip SHA-256: \`${sha}\`"
           if gh release view "v${version}" >/dev/null 2>&1; then
-            gh release upload "v${version}" "dist/jcy-${version}.zip" --clobber
+            gh release upload "v${version}" "dist/囧次元-${version}.zip" --clobber
             gh release edit "v${version}" --notes "$notes"
           else
-            gh release create "v${version}" "dist/jcy-${version}.zip" \
+            gh release create "v${version}" "dist/囧次元-${version}.zip" \
               --title "v${version}" --notes "$notes"
           fi
