@@ -7,7 +7,7 @@ Usage:
   python3 scripts/release.py --no-bump  # repackage current version
 
 Updates manifest.json (version + hosts rebuilt from main.js constants),
-index.json (version), dist/jcy-<version>.zip and dist/SHA256SUMS.
+index.json (version), dist/囧次元-<version>.zip and dist/SHA256SUMS.
 The zip is reproducible: fixed timestamp and 0644 permissions.
 """
 import argparse
@@ -79,9 +79,10 @@ def main() -> int:
 
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    for old in dist.glob("jcy-*.zip"):
-        old.unlink()
-    zip_path = dist / f"jcy-{version}.zip"
+    for pattern in ("jcy-*.zip", "囧次元-*.zip"):
+        for old in dist.glob(pattern):
+            old.unlink()
+    zip_path = dist / f"囧次元-{version}.zip"
     info = zipfile.ZipInfo("manifest.json", date_time=(1980, 1, 1, 0, 0, 0))
     info.external_attr = 0o644 << 16
     info.compress_type = zipfile.ZIP_DEFLATED
@@ -93,7 +94,8 @@ def main() -> int:
         z.writestr(main_info, (ROOT / "main.js").read_bytes())
 
     sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-    (dist / "SHA256SUMS").write_text(f"{sha}  {zip_path.name}\n", encoding="utf-8")
+    (dist / "SHA256SUMS").write_text(
+        f"{sha}  {zip_path.name}\n", encoding="utf-8")
     print(json.dumps({"version": version, "zip": zip_path.name, "sha256": sha,
                       "hosts": manifest["hosts"]}, ensure_ascii=False))
     return 0

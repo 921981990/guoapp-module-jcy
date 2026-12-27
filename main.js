@@ -56,16 +56,20 @@ var CFG = {
     "其他動漫": "316918480480763904",
     "其他动漫": "316918480480763904",
   },
-  // 电影/电视剧/更多精彩 are dynamic sections: verified 2026-12-27
-  // that 电影 (child of 更多精彩, alongside 电视剧) returns zero
-  // videos and 更多精彩 itself only holds 电视剧 items. Per user
-  // request they are not deleted: each category refresh probes them
-  // and they appear in the header only once they actually hold
-  // watchable items. Anchored so 动漫电影 is unaffected. 综艺 etc.
-  // stay hidden by name below.
-  DYNAMIC_CAT_RE: /^电影$|^电视剧$|^更多精彩$/,
-  DYNAMIC_CAT_PROBE_TTL_MS: 21600000,
-  NON_ANIME_CAT_RE: /电影解说|真人短剧|短剧|综艺|纪录片|体育|直播|午夜/
+  // Non-anime sections are dynamic, never deleted: 电影/电视剧/更多精彩
+  // exist today (verified 2026-12-27: 电影 returns zero videos, 更多精彩
+  // only holds 电视剧 items); 综艺/纪录片/体育/直播/短剧/电影解说/午夜
+  // do not exist yet and were a defensive hide-list until 2026-12-27,
+  // when the user asked for the same dynamic treatment. Each category
+  // refresh probes dynamic sections and they appear in the header only
+  // once they actually hold watchable items; inside them (and on the
+  // detail page) items are watchable, while search/home stay strict.
+  // 电影/电视剧/更多精彩 are anchored so 动漫电影 is unaffected; the
+  // rest match as substrings so 综艺节目/体育赛事 style names are
+  // covered, except 午夜 which must start the name and not be followed by
+  // 动漫/动画， so a normal anime section like 午夜动漫 is not caught.
+  DYNAMIC_CAT_RE: /^电影$|^电视剧$|^更多精彩$|电影解说|真人短剧|短剧|综艺|纪录片|体育|直播|^午夜(?!动漫|动画)/,
+  DYNAMIC_CAT_PROBE_TTL_MS: 21600000
 };
 // <<< CONSTANTS END
 
@@ -1268,20 +1272,15 @@ function fixCoverUrl(pic) {
 // live here; removed 2026-12-27 after verifying the API carries no
 // adult section or items -- it only false-positived on normal anime
 // whose titles contain words like 成人/写真.)
-// allowDynamic: inside a probed dynamic section （电影/电视剧/更多精彩）
-// and on the detail page, items from those sections are watchable, so
-// the non-anime category check is relaxed for them; still-hidden
-// sections （综艺 etc.) stay filtered even there. Search/home keep the
-// strict default.
+// allowDynamic: inside a probed dynamic section （电影/电视剧/更多精彩/
+// 综艺 etc.) and on the detail page, items from those sections are
+// watchable. Search/home keep the strict default, so dynamic-section
+// items never surface there.
 function isAnimeSafe(raw, allowDynamic) {
   if (!isRecord(raw)) return false;
+  if (allowDynamic) return true;
   var category = normalizeCategoryName(raw.categoryName);
-  if (category && CFG.DYNAMIC_CAT_RE.test(category)) {
-    if (!allowDynamic) return false;
-  } else if (category && CFG.NON_ANIME_CAT_RE.test(category)) {
-    return false;
-  }
-  return true;
+  return !(category && CFG.DYNAMIC_CAT_RE.test(category));
 }
 
 function formatRemarks(raw) {
@@ -1314,7 +1313,11 @@ function cardFromRaw(raw, allowDynamic) {
     id: id,
     name: name,
     pic: fixCoverUrl(item.coverUrl || item.posterUrl || ""),
-    type: trim(item.categoryName || "动漫"),
+    // Normalized: the host derives extra header tabs from item
+    // category values in its library cache, deduped by exact name,
+    // so a traditional value here resurrects a duplicate trad tab
+    // next to the simplified remote category (seen 2026-12-27).
+    type: normalizeCategoryName(item.categoryName || "动漫"),
     year: item.year && Number(item.year) > 0 ? String(item.year) : "",
     remarks: formatRemarks(item),
     desc: trim(item.description || ""),
@@ -1367,12 +1370,12 @@ function dramaFromCard(card) {
 
 /* ==================== 分类与目录 ==================== */
 
-// One entry per category: drop still-hidden non-anime sections, normalize
+// One entry per category: normalize
 // names to simplified, and dedupe simp/trad twins of the same category
 // (same id or different ids), preferring the entry that was already
 // simplified. Applied to API results, the fallback map and cached
 // lists alike, so a stale cache cannot resurrect a traditional twin.
-// Dynamic sections （电影/电视剧/更多精彩） are kept only when their id is in
+// Dynamic (non-anime) sections are kept only when their id is in
 // keepDynamicIds, i.e. a probe found watchable items in them.
 function cleanCategories(list, keepDynamicIds) {
   var result = [];
@@ -1385,11 +1388,7 @@ function cleanCategories(list, keepDynamicIds) {
     var rawName = trim(item.name);
     var name = normalizeCategoryName(rawName);
     if (!id || !name) continue;
-    if (CFG.DYNAMIC_CAT_RE.test(name)) {
-      if (!keepDynamicIds || !keepDynamicIds[id]) continue;
-    } else if (CFG.NON_ANIME_CAT_RE.test(name)) {
-      continue;
-    }
+    if (CFG.DYNAMIC_CAT_RE.test(name) && (!keepDynamicIds || !keepDynamicIds[id])) continue;
     var simplified = rawName === name;
     if (indexByName[name] === undefined) {
       if (seenIds[id]) continue;
@@ -1434,12 +1433,11 @@ function dynamicKeepIds(probe) {
 }
 
 // A dynamic section shows only if its first page holds at least one
-// item that would actually be visible inside it (not from a
-// still-hidden section like 综艺): 电影 filled with real films
-// appears, and 更多精彩 holding 电视剧 items appears too, since
-// 电视剧 is itself a dynamic section whose items are watchable
-// there. Probe failure keeps the last verdict, or hides the section
-// when there is none.
+// item that would actually be visible inside it: 电影 filled with
+// real films appears, and 更多精彩 holding 电视剧/综艺 items appears
+// too, since those are themselves dynamic sections whose items are
+// watchable there. Probe failure keeps the last verdict, or hides
+// the section when there is none.
 function probeDynamicCategory(entry, probe) {
   var existing = isRecord(probe.entries[entry.id]) ? probe.entries[entry.id] : null;
   if (existing && Date.now() - Number(existing.at || 0) < CFG.DYNAMIC_CAT_PROBE_TTL_MS) {
@@ -1785,8 +1783,8 @@ function fetchDetail(sourceId) {
     coverUrl: cover,
     pic: cover,
     totalEpisode: totalEpisode,
-    category: trim(video.categoryName || "动漫"),
-    categoryName: trim(video.categoryName || "动漫"),
+    category: normalizeCategoryName(video.categoryName || "动漫"),
+    categoryName: normalizeCategoryName(video.categoryName || "动漫"),
     remark: formatRemarks(video),
     badge: formatRemarks(video),
     tags: uniqueStrings(tags),

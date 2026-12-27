@@ -104,7 +104,7 @@ check('playlist sanitization', () => {
 });
 
 // No adult-keyword blocklist: a normal anime whose title contains
-// 成人/写真 opens fine; a still-hidden section （综艺） detail is rejected
+// 成人/写真 opens fine; a dynamic section （综艺） detail opens too
 check('adult-keyword title not filtered', () => {
   const ok = load(req => {
     if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: '成人写真集', categoryName: '日漫', totalEpisodes: 1 } } });
@@ -112,11 +112,12 @@ check('adult-keyword title not filtered', () => {
     throw new Error('unexpected ' + req.url);
   });
   assert.strictEqual(ok.api.detail('999').drama.title, '成人写真集');
-  const hidden = load(req => {
+  const dynamic = load(req => {
     if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'X', categoryName: '综艺', totalEpisodes: 1 } } });
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
     throw new Error('unexpected ' + req.url);
   });
-  assert.throws(() => hidden.api.detail('998'));
+  assert.strictEqual(dynamic.api.detail('998').drama.title, 'X');
 });
 
 // Chapters: union across lines, duplicates removed, one cache entry
@@ -252,7 +253,7 @@ check('detail cache hit', () => {
   assert.strictEqual(detailFetches, 1);
 });
 
-// Stale detail cache covers an API outage, but a filtered work stays gone
+// Stale detail cache covers an API outage, but a missing work stays gone
 check('detail stale fallback', () => {
   const stale = { drama: { title: 'Old' }, chapters: [] };
   const cache = {
@@ -260,11 +261,11 @@ check('detail stale fallback', () => {
   };
   const down = load(() => { throw new Error('down'); }, cache);
   assert.strictEqual(down.api.detail('999').drama.title, 'Old');
-  const filtered = load(req => {
-    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'X', categoryName: '综艺', totalEpisodes: 1 } } });
+  const missing = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: null } });
     throw new Error('unexpected ' + req.url);
   }, cache);
-  assert.throws(() => filtered.api.detail('999'));
+  assert.throws(() => missing.api.detail('999'));
 });
 
 // Dynamic sections （电影/电视剧/更多精彩） with no watchable items
@@ -282,12 +283,9 @@ check('dynamic categories hidden when empty', () => {
     ] } });
     if (req.url.includes('/video/categoryList')) {
       listCalls++;
-      // First three calls are the 电影/电视剧/更多精彩 probes: no
-      // watchable items (only still-hidden 综艺）. The fourth is the
-      // 动漫电影 page.
-      if (listCalls <= 3) return jsonResp({ code: 200, data: { videos: [
-        { id: '9', title: 'Variety Show', categoryName: '综艺' }
-      ], pageinfo: { pages: 1 } } });
+      // First three calls are the 电影/电视剧/更多精彩 probes: empty.
+      // The fourth is the 动漫电影 page.
+      if (listCalls <= 3) return jsonResp({ code: 200, data: { videos: [], pageinfo: { pages: 0 } } });
       return jsonResp({ code: 200, data: { videos: [
         { id: '1', title: 'Live Action', categoryName: '电影' },
         { id: '2', title: 'Anime Film', categoryName: '动漫电影' }
@@ -317,7 +315,7 @@ check('dynamic categories hidden when empty', () => {
 
 // Once 电影/电视剧 hold real items they appear in the header, and
 // 更多精彩 holding only 电视剧 items appears too (电视剧 is itself
-// dynamic); catalog items are visible (综艺 still filtered, adult
+// dynamic); catalog items are visible (综艺 items included, adult
 // keywords no longer blocked), detail opens, search stays strict on
 // non-anime categories, probe verdict cached
 check('dynamic category appears when populated', () => {
@@ -365,6 +363,7 @@ check('dynamic category appears when populated', () => {
     if (req.url.includes('/video/search')) return jsonResp({ code: 200, data: { videos: [
       { id: '1', title: 'Real Film', categoryName: '电影' },
       { id: '9', title: 'TV Drama', categoryName: '电视剧' },
+      { id: '5', title: 'Variety Show', categoryName: '综艺' },
       { id: '4', title: 'Anime', categoryName: '日漫' },
       { id: '7', title: '成人写真', categoryName: '日漫' }
     ], pageinfo: { pages: 1 } } });
@@ -376,7 +375,7 @@ check('dynamic category appears when populated', () => {
   assert.strictEqual(api.categories(true).map(c => c.name).join(','), '日漫,电影,电视剧,更多精彩');
   assert.strictEqual(probeCalls, 3);
   const page = api.catalogPage(1, '395169485606850560');
-  assert.strictEqual(page.items.map(i => i.title).join(','), 'Real Film,伦理片,TV Drama');
+  assert.strictEqual(page.items.map(i => i.title).join(','), 'Real Film,伦理片,TV Drama,Variety Show');
   const tvPage = api.catalogPage(1, '395169991744425984');
   assert.strictEqual(tvPage.items.map(i => i.title).join(','), 'TV Drama,伦理剧');
   // Search keeps the strict non-anime filter, adult keywords pass
@@ -412,6 +411,52 @@ check('dynamic category appears when populated', () => {
     throw new Error('unexpected ' + req.url);
   });
   assert.strictEqual(detailAdult.api.detail('2').drama.title, '伦理片');
+});
+
+// Former hide-list sections （综艺/纪录片/体育/直播/短剧/电影解说/午夜）
+// are dynamic like 电影/电视剧: populated ones appear (substring names
+// like 体育赛事 included), empty ones stay out, catalog/detail open,
+// search stays strict; 午夜动漫 is a normal anime section, not dynamic
+check('former hide-list categories are dynamic', () => {
+  let listCalls = 0;
+  const { api } = load(req => {
+    if (req.url.includes('/type/listActive')) return jsonResp({ code: 200, data: { types: [
+      { id: '316918479042117632', name: '日漫' },
+      { id: '100000000000000001', name: '综艺' },
+      { id: '100000000000000002', name: '纪录片' },
+      { id: '100000000000000003', name: '体育赛事' },
+      { id: '100000000000000004', name: '午夜动漫' },
+      { id: '395168235306913792', name: '更多精彩' }
+    ] } });
+    if (req.url.includes('/video/categoryList')) {
+      listCalls++;
+      // Probes run in list order: 综艺 populated, 纪录片 empty,
+      // 体育赛事 populated, 更多精彩 holds only 综艺 items.
+      // The fifth call is the 综艺 catalog page.
+      if (listCalls === 2) return jsonResp({ code: 200, data: { videos: [], pageinfo: { pages: 0 } } });
+      if (listCalls === 4) return jsonResp({ code: 200, data: { videos: [
+        { id: '5', title: 'Variety Show', categoryName: '综艺' }
+      ], pageinfo: { pages: 1 } } });
+      return jsonResp({ code: 200, data: { videos: [
+        { id: '5', title: 'Variety Show', categoryName: '综艺' },
+        { id: '6', title: 'Match', categoryName: '体育赛事' }
+      ], pageinfo: { pages: 1 } } });
+    }
+    if (req.url.includes('/video/search')) return jsonResp({ code: 200, data: { videos: [
+      { id: '5', title: 'Variety Show', categoryName: '综艺' },
+      { id: '6', title: 'Match', categoryName: '体育赛事' },
+      { id: '4', title: 'Anime', categoryName: '日漫' },
+      { id: '7', title: 'Late Anime', categoryName: '午夜动漫' }
+    ], pageinfo: { pages: 1 } } });
+    throw new Error('unexpected ' + req.url);
+  });
+  // 纪录片 empty -> hidden; 综艺/体育赛事 populated -> shown;
+  // 更多精彩 holding only 综艺 items -> shown; 午夜动漫 normal
+  assert.strictEqual(api.categories(true).map(c => c.name).join(','),
+    '日漫,综艺,体育赛事,午夜动漫,更多精彩');
+  const page = api.catalogPage(1, '100000000000000001');
+  assert.strictEqual(page.items.map(i => i.title).join(','), 'Variety Show,Match');
+  assert.strictEqual(api.search(1, 'Show').items.map(i => i.title).join(','), 'Anime,Late Anime');
 });
 
 // Simp/trad twins of one category collapse to a single simplified
@@ -450,6 +495,30 @@ check('simp/trad category dedupe', () => {
     offline.api.categories(true).map(c => c.name).join(','),
     '日漫,国漫,韩国动漫,动漫电影,欧美动漫,动态漫,其他动漫'
   );
+});
+
+
+// Host derives extra header tabs from library items' category values
+// (guoapp SourceCatalog local categories, deduped by exact name), so
+// items must never carry a traditional category even if the API does.
+check('item category normalized for host tabs', () => {
+  const { api } = load(req => {
+    if (req.url.includes('/video/categoryList')) return jsonResp({ code: 200, data: { videos: [
+      { id: '1', title: 'A', categoryName: '國漫' },
+      { id: '2', title: 'B', categoryName: '歐美動漫' }
+    ], pageinfo: { pages: 1 } } });
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: {
+      title: 'A', categoryName: '動態漫', totalEpisodes: 1 } } });
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [
+      { code: 'mp4', episodeNum: 1 } ] } });
+    throw new Error('unexpected ' + req.url);
+  });
+  const page = api.catalogPage(1, '316918479834841088');
+  assert.strictEqual(page.items.map(i => i.category).join(','), '国漫,欧美动漫');
+  assert.strictEqual(page.items.map(i => i.categoryName).join(','), '国漫,欧美动漫');
+  const detail = api.detail('1');
+  assert.strictEqual(detail.drama.category, '动态漫');
+  assert.strictEqual(detail.drama.categoryName, '动态漫');
 });
 
 console.log(passed + ' tests passed');
