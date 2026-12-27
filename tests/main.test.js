@@ -145,6 +145,32 @@ check('cover scheme allowlist', () => {
   assert.strictEqual(api.coverAddress({ cover: '//img.example/a.jpg' }), 'https://img.example/a.jpg');
 });
 
+// Douban cover mirrors img2/img3/img9 hotlink-block (HTTP 418) without
+// a douban referer; img1 serves the same file unchecked, so covers are
+// rewritten there. A malformed coverUrl falls back to posterUrl.
+check('douban cover mirror + poster fallback', () => {
+  const { api } = load(req => {
+    if (req.url.includes('/video/categoryList')) return jsonResp({ code: 200, data: { videos: [
+      { id: '1', title: 'A', categoryName: '韩国动漫',
+        coverUrl: 'https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.webp' },
+      { id: '2', title: 'B', categoryName: '韩国动漫',
+        coverUrl: 'not a url', posterUrl: 'https://img9.doubanio.com/view/photo/s_ratio_poster/public/p2.webp' },
+      { id: '3', title: 'C', categoryName: '韩国动漫',
+        coverUrl: 'http://p0.qhimg.com/t01.jpg' }
+    ], pageinfo: { pages: 1 } } });
+    throw new Error('unexpected ' + req.url);
+  });
+  const page = api.catalogPage(1, '316918481483202560');
+  assert.strictEqual(page.items[0].cover,
+    'https://img1.doubanio.com/view/photo/s_ratio_poster/public/p1.webp');
+  assert.strictEqual(page.items[1].cover,
+    'https://img1.doubanio.com/view/photo/s_ratio_poster/public/p2.webp');
+  assert.strictEqual(page.items[2].cover, 'https://p0.qhimg.com/t01.jpg');
+  assert.strictEqual(
+    api.coverAddress({ cover: 'https://img2.doubanio.com/view/photo/x.jpg' }),
+    'https://img1.doubanio.com/view/photo/x.jpg');
+});
+
 // Stale category cache refreshes before rejecting a new category
 check('category cache refresh', () => {
   const cache = { 'jcy.v1.cats': JSON.stringify([{ id: '111111111111111', name: '日漫' }]) };

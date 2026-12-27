@@ -1260,11 +1260,16 @@ function absolutePic(pic) {
   return url;
 }
 
-function fixCoverUrl(pic) {
-  var url = absolutePic(pic);
+function fixCoverUrl(pic, fallbackPic) {
+  var url = absolutePic(pic) || absolutePic(fallbackPic);
   if (!url) return "";
   url = url.replace(/^http:\/\//i, "https://");
-  url = url.replace(/^(https:\/\/)img\d+\.doubanio\.com\//i, "$1img9.doubanio.com/");
+  // Douban covers (common in 韩国动漫/电视剧/更多精彩） hotlink-block
+  // with HTTP 418 on img2/img3/img9 unless the referer is douban.com,
+  // which the host does not send; img1 serves the same files without
+  // the check (verified 2026-12-27, all UA variants). The old rewrite
+  // to img9 picked a blocked mirror, so those covers showed blank.
+  url = url.replace(/^(https:\/\/)img\d+\.doubanio\.com\//i, "$1img1.doubanio.com/");
   return url;
 }
 
@@ -1312,7 +1317,7 @@ function cardFromRaw(raw, allowDynamic) {
   return {
     id: id,
     name: name,
-    pic: fixCoverUrl(item.coverUrl || item.posterUrl || ""),
+    pic: fixCoverUrl(item.coverUrl, item.posterUrl),
     // Normalized: the host derives extra header tabs from item
     // category values in its library cache, deduped by exact name,
     // so a traditional value here resurrects a duplicate trad tab
@@ -1754,7 +1759,7 @@ function fetchDetail(sourceId) {
     host.log("jcy 加载剧集失败: " + e.message);
   }
   var title = trim(video.title) || videoId;
-  var cover = fixCoverUrl(video.coverUrl || video.posterUrl || "");
+  var cover = fixCoverUrl(video.coverUrl, video.posterUrl);
   var descParts = [];
   var description = trim(video.description);
   if (description) descParts.push(description);
