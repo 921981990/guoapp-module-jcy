@@ -1,7 +1,7 @@
 {
   "id": "jcy",
   "name": "囧次元",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "囧次元动漫源，MagicSDK V3 协议，逆向自囧次元官方安卓版",
   "runtime": "js",
   "api": 2,
