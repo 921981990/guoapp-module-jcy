@@ -27,8 +27,13 @@ var CFG = {
   RESOLVE_TIMEOUT_MS: 6000,
   BOOTSTRAP_TIMEOUT_MS: 8000,
   HOSTS_CACHE_TTL_MS: 21600000,
+  LEARNED_HOSTS_TTL_MS: 2592000000,
+  HOST_COOLDOWN_MS: 900000,
   BOOTSTRAP_CACHE_TTL_MS: 43200000,
   CATEGORIES_CACHE_TTL_MS: 21600000,
+  CATALOG_CACHE_TTL_MS: 720000,
+  DETAIL_CACHE_TTL_MS: 900000,
+  STALE_CACHE_TTL_MS: 86400000,
   PAGE_SIZE: 20,
   DEFAULT_CATEGORY_ID: "316918479042117632",
   DEFAULT_CAT_MAP: {
@@ -51,21 +56,32 @@ var CFG = {
     "其他動漫": "316918480480763904",
     "其他动漫": "316918480480763904",
   },
-  ADULT_RE: /伦理|福利|写真|三级|里番|无码|有码|成人|情色|色情|18禁|H漫/,
-  NON_ANIME_CAT_RE: /电影解说|真人短剧|短剧|电视剧|综艺|纪录片|体育|直播|午夜|伦理|福利/
+  // 电影/电视剧/更多精彩 are dynamic sections: verified 2026-12-27
+  // that 电影 (child of 更多精彩, alongside 电视剧) returns zero
+  // videos and 更多精彩 itself only holds 电视剧 items. Per user
+  // request they are not deleted: each category refresh probes them
+  // and they appear in the header only once they actually hold
+  // watchable items. Anchored so 动漫电影 is unaffected. 综艺 etc.
+  // stay hidden by name below.
+  DYNAMIC_CAT_RE: /^电影$|^电视剧$|^更多精彩$/,
+  DYNAMIC_CAT_PROBE_TTL_MS: 21600000,
+  NON_ANIME_CAT_RE: /电影解说|真人短剧|短剧|综艺|纪录片|体育|直播|午夜/
 };
 // <<< CONSTANTS END
 
 var KV = {
   DID: "jcy.v1.did",
   HOSTS: "jcy.v1.hosts",
+  LEARNED_HOSTS: "jcy.v1.hostsLearned",
+  HOST_HEALTH: "jcy.v1.hostHealth",
   BOOT: "jcy.v1.boot",
-  CATS: "jcy.v1.cats"
+  CATS: "jcy.v1.cats",
+  CAT_PROBE: "jcy.v1.catProbe"
 };
 
 var state = {
   hosts: null,
-  hostIndex: 0,
+  hostHealth: null,
   masterSecret: "",
   signSecret: "",
   deviceSecret: "",
@@ -99,6 +115,29 @@ function asRecord(v) {
 function positiveInt(v, fallback) {
   var n = Number(v);
   return Math.floor(n) === n && n > 0 ? n : fallback;
+}
+
+// Traditional->simplified for category/tag vocabulary. The live API
+// returns one simplified category set (verified 2026-12-27), but the
+// built-in fallback map lists traditional names first and item tags
+// carry traditional category names (e.g. 韓國動漫 next to categoryName
+// 韩国动漫), which showed up as duplicated simp/trad headers and tags.
+var TRAD_TO_SIMP = {
+  "國": "国", "韓": "韩", "動": "动", "歐": "欧", "態": "态", "電": "电",
+  "視": "视", "劇": "剧", "場": "场", "綜": "综", "藝": "艺", "紀": "纪",
+  "錄": "录", "體": "体", "倫": "伦", "裡": "里", "寫": "写", "熱": "热",
+  "戰": "战", "鬥": "斗", "險": "险", "勵": "励", "歡": "欢", "愛": "爱",
+  "學": "学", "園": "园", "偵": "侦", "懸": "悬", "驚": "惊", "嚇": "吓"
+};
+
+function normalizeCategoryName(name) {
+  var value = trim(name);
+  var out = "";
+  for (var i = 0; i < value.length; i++) {
+    var ch = value.charAt(i);
+    out += TRAD_TO_SIMP[ch] || ch;
+  }
+  return out;
 }
 
 function uniqueStrings(list) {
@@ -265,6 +304,22 @@ function readCacheJson(key) {
 
 function writeCacheJson(key, value, ttlMs) {
   cacheTextSet(key, JSON.stringify(value), ttlMs);
+}
+
+// Timestamped cache entry: fresh for freshTtlMs, then kept as a stale
+// fallback (host cache TTL) so an API outage shows old data, not a blank.
+function readTimedCache(key) {
+  var entry = readCacheJson(key);
+  if (!isRecord(entry) || !isFinite(Number(entry.t)) || entry.d === undefined) return null;
+  return entry;
+}
+
+function writeTimedCache(key, data) {
+  writeCacheJson(key, { t: Date.now(), d: data }, CFG.STALE_CACHE_TTL_MS);
+}
+
+function timedCacheFresh(entry, freshTtlMs) {
+  return !!entry && Date.now() - Number(entry.t) < freshTtlMs;
 }
 
 /* ==================== MagicSDK V3 算法 ==================== */
@@ -874,6 +929,64 @@ function registerDynamicHosts(hosts) {
   }
 }
 
+// Last-good host is tried first (single-line reuse); a failed host cools
+// down for HOST_COOLDOWN_MS and drops to the tail. Persisted so a cold
+// start does not re-hit dead hosts first. Cooled hosts are still tried
+// when everything else fails (or everything is cooled).
+function loadHostHealth() {
+  if (state.hostHealth) return state.hostHealth;
+  var cached = readCacheJson(KV.HOST_HEALTH);
+  var health = { good: "", cool: {} };
+  if (isRecord(cached)) {
+    if (typeof cached.good === "string") health.good = cached.good;
+    if (isRecord(cached.cool)) {
+      var nowMs = Date.now();
+      for (var base in cached.cool) {
+        var until = Number(cached.cool[base]);
+        if (isFinite(until) && until > nowMs) health.cool[base] = until;
+      }
+    }
+  }
+  state.hostHealth = health;
+  return health;
+}
+
+function saveHostHealth() {
+  writeCacheJson(KV.HOST_HEALTH, state.hostHealth, CFG.LEARNED_HOSTS_TTL_MS);
+}
+
+function markHostGood(base) {
+  var health = loadHostHealth();
+  if (health.good === base && !health.cool[base]) return;
+  health.good = base;
+  delete health.cool[base];
+  saveHostHealth();
+}
+
+function markHostBad(base) {
+  var health = loadHostHealth();
+  health.cool[base] = Date.now() + CFG.HOST_COOLDOWN_MS;
+  saveHostHealth();
+}
+
+function orderHosts(hosts) {
+  var health = loadHostHealth();
+  var nowMs = Date.now();
+  var ready = [];
+  var cooled = [];
+  for (var i = 0; i < hosts.length; i++) {
+    var until = Number(health.cool[hosts[i]]);
+    if (isFinite(until) && until > nowMs) cooled.push(hosts[i]);
+    else ready.push(hosts[i]);
+  }
+  var goodAt = ready.indexOf(health.good);
+  if (goodAt > 0) {
+    ready.splice(goodAt, 1);
+    ready.unshift(health.good);
+  }
+  return ready.concat(cooled);
+}
+
 function withDefaultHosts(hosts) {
   var out = [];
   var all = asArray(hosts).concat(CFG.DEFAULT_HOSTS);
@@ -881,6 +994,32 @@ function withDefaultHosts(hosts) {
     if (all[i] && out.indexOf(all[i]) < 0) out.push(all[i]);
   }
   return out.slice(0, 8);
+}
+
+// Hosts learned from address resolution are kept for 30 days as a last
+// fallback tier, behind fresh resolve results and the default hosts.
+function readLearnedHosts() {
+  var cached = readCacheJson(KV.LEARNED_HOSTS);
+  var out = [];
+  if (Array.isArray(cached)) {
+    for (var i = 0; i < cached.length && out.length < 6; i++) {
+      var base = endpointToBase(cached[i]);
+      if (base && out.indexOf(base) < 0) out.push(base);
+    }
+  }
+  return out;
+}
+
+function rememberLearnedHosts(hosts) {
+  var merged = [];
+  var all = asArray(hosts).concat(readLearnedHosts());
+  for (var i = 0; i < all.length && merged.length < 12; i++) {
+    var base = endpointToBase(all[i]);
+    if (base && merged.indexOf(base) < 0) merged.push(base);
+  }
+  if (merged.length > 0) {
+    writeCacheJson(KV.LEARNED_HOSTS, merged, CFG.LEARNED_HOSTS_TTL_MS);
+  }
 }
 
 function resolveHosts() {
@@ -910,10 +1049,10 @@ function resolveHosts() {
       }
       if (out.length > 0) {
         state.hosts = withDefaultHosts(out);
-        state.hostIndex = 0;
         writeCacheJson(KV.HOSTS, out, CFG.HOSTS_CACHE_TTL_MS);
+        rememberLearnedHosts(out);
         registerDynamicHosts(out);
-        return state.hosts;
+        return getHosts();
       }
     } catch (e) {
       host.log("jcy 寻址节点失败: " + e.message);
@@ -923,25 +1062,26 @@ function resolveHosts() {
 }
 
 function getHosts() {
+  var primary = [];
   if (state.hosts && state.hosts.length > 0) {
-    state.hosts = withDefaultHosts(state.hosts);
-    return state.hosts;
-  }
-  var cached = readCacheJson(KV.HOSTS);
-  if (Array.isArray(cached)) {
-    var out = [];
-    for (var i = 0; i < cached.length && out.length < 6; i++) {
-      var base = endpointToBase(cached[i]);
-      if (base) out.push(base);
+    primary = state.hosts;
+  } else {
+    var cached = readCacheJson(KV.HOSTS);
+    if (Array.isArray(cached)) {
+      for (var i = 0; i < cached.length && primary.length < 6; i++) {
+        var base = endpointToBase(cached[i]);
+        if (base && primary.indexOf(base) < 0) primary.push(base);
+      }
     }
-    if (out.length > 0) {
-      state.hosts = withDefaultHosts(out);
-      registerDynamicHosts(out);
-      return state.hosts;
-    }
+    if (primary.length > 0) registerDynamicHosts(primary);
   }
-  state.hosts = CFG.DEFAULT_HOSTS.slice();
-  return state.hosts;
+  var combined = [];
+  var tiers = primary.concat(CFG.DEFAULT_HOSTS).concat(readLearnedHosts());
+  for (var j = 0; j < tiers.length && combined.length < 12; j++) {
+    if (tiers[j] && combined.indexOf(tiers[j]) < 0) combined.push(tiers[j]);
+  }
+  state.hosts = combined;
+  return orderHosts(combined);
 }
 
 function refreshBootstrap() {
@@ -971,18 +1111,22 @@ function refreshBootstrap() {
         timeoutMs: CFG.BOOTSTRAP_TIMEOUT_MS
       });
       var raw = resp.body;
-      if (!raw || raw.length === 0) continue;
+      if (!raw || raw.length === 0) {
+        markHostBad(hosts[i]);
+        continue;
+      }
       var secrets = decryptBootstrapJpeg(raw, Math.floor(nowMs / 1000));
       if (!secrets) continue;
       state.masterSecret = secrets.masterSecret;
       state.signSecret = secrets.signSecret;
       state.deviceSecret = deriveDeviceSecret(secrets.masterSecret);
       state.secretsLoaded = true;
-      state.hostIndex = i;
+      markHostGood(hosts[i]);
       writeCacheJson(KV.BOOT, secrets, CFG.BOOTSTRAP_CACHE_TTL_MS);
       host.log("jcy 引导密钥已更新");
       return true;
     } catch (e) {
+      markHostBad(hosts[i]);
       host.log("jcy 引导密钥刷新失败: " + e.message);
     }
   }
@@ -1011,8 +1155,7 @@ function apiCallRaw(path, payload) {
   var lastErrorResponse = null;
   for (var attempt = 0; attempt < 2; attempt++) {
     for (var offset = 0; offset < hosts.length; offset++) {
-      var index = (state.hostIndex + offset) % hosts.length;
-      var base = hosts[index];
+      var base = hosts[offset];
       try {
         var encrypted = v3Encrypt(state.deviceSecret, plainBytes);
         var timestamp = String(Date.now());
@@ -1039,11 +1182,15 @@ function apiCallRaw(path, payload) {
         });
         var httpStatus = Number(resp.status || resp.statusCode || 0);
         if (httpStatus === 429 || httpStatus >= 500) {
+          markHostBad(base);
           host.log("jcy 接口失败 " + path + " " + base.replace(/^https?:\/\//i, "") + ": HTTP " + httpStatus);
           continue;
         }
         var raw = resp.body;
-        if (!raw || raw.length === 0) continue;
+        if (!raw || raw.length === 0) {
+          markHostBad(base);
+          continue;
+        }
         var responseBytes;
         if (hasEncryptedHeader(resp.headers) || raw[0] === 0x03) {
           responseBytes = v3Decrypt(state.deviceSecret, raw);
@@ -1051,12 +1198,17 @@ function apiCallRaw(path, payload) {
           responseBytes = raw;
         }
         var parsed = parseJson(fromBytes(responseBytes));
-        if (!isRecord(parsed)) continue;
+        if (!isRecord(parsed)) {
+          markHostBad(base);
+          continue;
+        }
         if (parsed.code === 200 || parsed.success === true) {
-          state.hostIndex = index;
+          markHostGood(base);
           return parsed;
         }
         if (parsed.code === 403 && !parsed.data) {
+          // Host answered; the problem is auth, not connectivity.
+          markHostGood(base);
           lastErrorResponse = parsed;
           break;
         }
@@ -1066,11 +1218,14 @@ function apiCallRaw(path, payload) {
         // bootstrap refresh for those.
         var code = Number(parsed.code);
         if (code > 0 && [408, 429, 500, 502, 503, 504].indexOf(code) < 0) {
+          markHostGood(base);
           return parsed;
         }
+        markHostBad(base);
         lastErrorResponse = parsed;
         host.log("jcy 接口失败 " + path + " " + base.replace(/^https?:\/\//i, "") + ": code " + parsed.code);
       } catch (e) {
+        markHostBad(base);
         host.log("jcy 接口失败 " + path + " " + base.replace(/^https?:\/\//i, "") + ": " + e.message);
       }
     }
@@ -1109,14 +1264,24 @@ function fixCoverUrl(pic) {
   return url;
 }
 
-function isAnimeSafe(raw) {
+// Category-visibility check only. (An adult-keyword blocklist used to
+// live here; removed 2026-12-27 after verifying the API carries no
+// adult section or items -- it only false-positived on normal anime
+// whose titles contain words like 成人/写真.)
+// allowDynamic: inside a probed dynamic section （电影/电视剧/更多精彩）
+// and on the detail page, items from those sections are watchable, so
+// the non-anime category check is relaxed for them; still-hidden
+// sections （综艺 etc.) stay filtered even there. Search/home keep the
+// strict default.
+function isAnimeSafe(raw, allowDynamic) {
   if (!isRecord(raw)) return false;
-  var category = trim(raw.categoryName);
-  if (category && CFG.NON_ANIME_CAT_RE.test(category)) return false;
-  var combined = [raw.title, raw.videoName, raw.subTitle, raw.tags, raw.types, category]
-    .map(text)
-    .join(" ");
-  return !CFG.ADULT_RE.test(combined);
+  var category = normalizeCategoryName(raw.categoryName);
+  if (category && CFG.DYNAMIC_CAT_RE.test(category)) {
+    if (!allowDynamic) return false;
+  } else if (category && CFG.NON_ANIME_CAT_RE.test(category)) {
+    return false;
+  }
+  return true;
 }
 
 function formatRemarks(raw) {
@@ -1138,8 +1303,8 @@ function formatRemarks(raw) {
   return trim(raw.quality || raw.coverBadge || "");
 }
 
-function cardFromRaw(raw) {
-  if (!isAnimeSafe(raw)) return null;
+function cardFromRaw(raw, allowDynamic) {
+  if (!isAnimeSafe(raw, allowDynamic)) return null;
   var item = asRecord(raw);
   var id = trim(item.id !== undefined && item.id !== null && item.id !== "" ? item.id : item.videoId);
   var name = trim(item.title || item.videoName || "");
@@ -1154,18 +1319,21 @@ function cardFromRaw(raw) {
     remarks: formatRemarks(item),
     desc: trim(item.description || ""),
     totalEpisode: current,
-    tags: [trim(item.categoryName), item.year ? String(item.year) : "", trim(item.area)]
-      .concat(splitCsv(item.tags || item.types))
-      .filter(function (v) { return !!v; })
+    tags: uniqueStrings(
+      [trim(item.categoryName), item.year ? String(item.year) : "", trim(item.area)]
+        .concat(splitCsv(item.tags || item.types))
+        .filter(function (v) { return !!v; })
+        .map(normalizeCategoryName)
+    )
   };
 }
 
-function mapCardList(list) {
+function mapCardList(list, allowDynamic) {
   if (!Array.isArray(list)) return [];
   var out = [];
   var seen = {};
   for (var i = 0; i < list.length; i++) {
-    var card = cardFromRaw(list[i]);
+    var card = cardFromRaw(list[i], allowDynamic);
     if (!card || seen[card.id]) continue;
     seen[card.id] = true;
     out.push(card);
@@ -1199,41 +1367,162 @@ function dramaFromCard(card) {
 
 /* ==================== 分类与目录 ==================== */
 
-function fallbackCategories() {
-  var seen = {};
+// One entry per category: drop still-hidden non-anime sections, normalize
+// names to simplified, and dedupe simp/trad twins of the same category
+// (same id or different ids), preferring the entry that was already
+// simplified. Applied to API results, the fallback map and cached
+// lists alike, so a stale cache cannot resurrect a traditional twin.
+// Dynamic sections （电影/电视剧/更多精彩） are kept only when their id is in
+// keepDynamicIds, i.e. a probe found watchable items in them.
+function cleanCategories(list, keepDynamicIds) {
   var result = [];
-  for (var title in CFG.DEFAULT_CAT_MAP) {
-    var key = CFG.DEFAULT_CAT_MAP[title];
-    if (seen[key]) continue;
-    seen[key] = true;
-    result.push({ id: key, name: title });
+  var indexByName = {};
+  var wasSimplified = {};
+  var seenIds = {};
+  for (var i = 0; i < list.length; i++) {
+    var item = asRecord(list[i]);
+    var id = trim(item.id);
+    var rawName = trim(item.name);
+    var name = normalizeCategoryName(rawName);
+    if (!id || !name) continue;
+    if (CFG.DYNAMIC_CAT_RE.test(name)) {
+      if (!keepDynamicIds || !keepDynamicIds[id]) continue;
+    } else if (CFG.NON_ANIME_CAT_RE.test(name)) {
+      continue;
+    }
+    var simplified = rawName === name;
+    if (indexByName[name] === undefined) {
+      if (seenIds[id]) continue;
+      seenIds[id] = true;
+      indexByName[name] = result.length;
+      wasSimplified[name] = simplified;
+      result.push({ id: id, name: name });
+    } else if (simplified && !wasSimplified[name] && !seenIds[id]) {
+      delete seenIds[result[indexByName[name]].id];
+      seenIds[id] = true;
+      result[indexByName[name]].id = id;
+      wasSimplified[name] = true;
+    }
   }
   return result;
 }
 
+function fallbackCategories() {
+  var entries = [];
+  for (var title in CFG.DEFAULT_CAT_MAP) {
+    entries.push({ id: CFG.DEFAULT_CAT_MAP[title], name: title });
+  }
+  return cleanCategories(entries);
+}
+
+// Probe results for dynamic sections: {entries: {id: {name, visible,
+// at}}}. Kept a week in the host cache so the last verdict survives
+// as a fallback; freshness is judged by `at` against the probe TTL
+// (same 6h cycle as the category cache).
+function readCatProbe() {
+  var probe = readCacheJson(KV.CAT_PROBE);
+  if (!isRecord(probe) || !isRecord(probe.entries)) return { entries: {} };
+  return probe;
+}
+
+function dynamicKeepIds(probe) {
+  var keep = {};
+  for (var id in probe.entries) {
+    if (isRecord(probe.entries[id]) && probe.entries[id].visible) keep[id] = true;
+  }
+  return keep;
+}
+
+// A dynamic section shows only if its first page holds at least one
+// item that would actually be visible inside it (not from a
+// still-hidden section like 综艺): 电影 filled with real films
+// appears, and 更多精彩 holding 电视剧 items appears too, since
+// 电视剧 is itself a dynamic section whose items are watchable
+// there. Probe failure keeps the last verdict, or hides the section
+// when there is none.
+function probeDynamicCategory(entry, probe) {
+  var existing = isRecord(probe.entries[entry.id]) ? probe.entries[entry.id] : null;
+  if (existing && Date.now() - Number(existing.at || 0) < CFG.DYNAMIC_CAT_PROBE_TTL_MS) {
+    return !!existing.visible;
+  }
+  var list = apiCall("/api/v1/app/client/video/categoryList", {
+    pageIndex: 1,
+    pageSize: 50,
+    categoryId: entry.id,
+    filters: [],
+    sort: "",
+    billing: ""
+  });
+  if (!list) {
+    if (!existing) probe.entries[entry.id] = { name: entry.name, visible: false, at: 0 };
+    return existing ? !!existing.visible : false;
+  }
+  var videos = asArray(list.videos);
+  var visible = false;
+  for (var i = 0; i < videos.length; i++) {
+    if (isAnimeSafe(videos[i], true)) { visible = true; break; }
+  }
+  probe.entries[entry.id] = { name: entry.name, visible: visible, at: Date.now() };
+  return visible;
+}
+
+function isDynamicCategoryId(categoryId) {
+  var id = trim(categoryId);
+  if (!id) return false;
+  if (isRecord(readCatProbe().entries[id])) return true;
+  var lists = [state.categories, readCacheJson(KV.CATS)];
+  for (var i = 0; i < lists.length; i++) {
+    if (!Array.isArray(lists[i])) continue;
+    for (var j = 0; j < lists[i].length; j++) {
+      var item = asRecord(lists[i][j]);
+      if (trim(item.id) === id && CFG.DYNAMIC_CAT_RE.test(normalizeCategoryName(item.name))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function loadCategories(force) {
   if (!force && state.categories) return state.categories;
+  var probe = readCatProbe();
   if (!force) {
     var cached = readCacheJson(KV.CATS);
     if (Array.isArray(cached) && cached.length > 0) {
-      state.categories = cached;
-      return cached;
+      // A legacy cache may list dynamic sections that were never
+      // probed; refresh (and probe) instead of trusting it. Otherwise
+      // re-clean on read so stale/duplicated headers do not linger,
+      // keeping dynamic sections the probe last found populated.
+      var unprobed = cached.some(function (item) {
+        var entry = asRecord(item);
+        return CFG.DYNAMIC_CAT_RE.test(normalizeCategoryName(entry.name)) &&
+          !isRecord(probe.entries[trim(entry.id)]);
+      });
+      if (!unprobed) {
+        var visible = cleanCategories(cached, dynamicKeepIds(probe));
+        if (visible.length > 0) {
+          state.categories = visible;
+          return visible;
+        }
+      }
     }
   }
   var response = apiCall("/api/v1/app/client/type/listActive", { pageIndex: 1, pageSize: 100 });
   if (!response) return fallbackCategories();
   var types = asArray(response.types);
-  var result = [];
-  var seen = {};
+  var probedIds = {};
   for (var i = 0; i < types.length; i++) {
-    var t = asRecord(types[i]);
-    var id = trim(t.id);
-    var name = trim(t.name);
-    if (!id || !name || seen[id]) continue;
-    if (CFG.NON_ANIME_CAT_RE.test(name) || CFG.ADULT_RE.test(name)) continue;
-    seen[id] = true;
-    result.push({ id: id, name: name });
+    var item = asRecord(types[i]);
+    var id = trim(item.id);
+    var name = normalizeCategoryName(item.name);
+    if (!id || probedIds[id] || !CFG.DYNAMIC_CAT_RE.test(name)) continue;
+    probedIds[id] = true;
+    probeDynamicCategory({ id: id, name: name }, probe);
   }
+  if (Object.keys(probedIds).length > 0) {
+    writeCacheJson(KV.CAT_PROBE, probe, 7 * 24 * 3600 * 1000);
+  }
+  var result = cleanCategories(types, dynamicKeepIds(probe));
   if (result.length === 0) return fallbackCategories();
   state.categories = result;
   writeCacheJson(KV.CATS, result, CFG.CATEGORIES_CACHE_TTL_MS);
@@ -1271,13 +1560,13 @@ function validCategory(category) {
   return /^\d{15,20}$/.test(value);
 }
 
-function dramaPageFrom(videos, pages, page) {
-  var items = mapCardList(videos).map(dramaFromCard);
+function dramaPageFrom(videos, pages, page, allowDynamic) {
+  var items = mapCardList(videos, allowDynamic).map(dramaFromCard);
   var hasMore = isFinite(pages) && pages > 0 ? page < pages : videos.length >= CFG.PAGE_SIZE;
   return { items: items, hasMore: hasMore };
 }
 
-function catalogPage(page, category) {
+function fetchCatalogPage(page, category) {
   var p = positiveInt(page, 1);
   var cat = trim(category);
   var videos = [];
@@ -1319,7 +1608,29 @@ function catalogPage(page, category) {
     videos = asArray(list.videos);
     pages = Number(asRecord(list.pageinfo).pages);
   }
-  return dramaPageFrom(videos, pages, p);
+  return dramaPageFrom(videos, pages, p, !!cat && isDynamicCategoryId(cat));
+}
+
+// Category pages are cached briefly; the home recommend feed (no
+// category) is dynamic, so it is always fetched live and only falls
+// back to the stale copy when the API is unreachable.
+function catalogPage(page, category) {
+  var p = positiveInt(page, 1);
+  var cat = trim(category);
+  var key = "jcy.v1.cat." + (cat ? encodeURIComponent(cat) : "home") + "." + p;
+  var entry = readTimedCache(key);
+  if (cat && timedCacheFresh(entry, CFG.CATALOG_CACHE_TTL_MS)) return entry.d;
+  try {
+    var result = fetchCatalogPage(p, cat);
+    writeTimedCache(key, result);
+    return result;
+  } catch (e) {
+    if (entry) {
+      host.log("jcy 目录接口失败，使用缓存兜底: " + e.message);
+      return entry.d;
+    }
+    throw e;
+  }
 }
 
 function search(page, query) {
@@ -1428,7 +1739,7 @@ function buildChapters(videoId, episodes, players) {
   return { code: chosen, chapters: chapters };
 }
 
-function detail(sourceId) {
+function fetchDetail(sourceId) {
   var videoId = trim(sourceId);
   if (!videoId) throw new Error("作品 ID 不能为空");
   var detailResp = apiCall("/api/v1/app/client/video/detail", { videoId: videoId });
@@ -1437,7 +1748,7 @@ function detail(sourceId) {
   if (!isRecord(detailResp.video) || Object.keys(video).length === 0) {
     throw new Error("未找到该作品");
   }
-  if (!isAnimeSafe(video)) throw new Error("未找到该作品");
+  if (!isAnimeSafe(video, true)) throw new Error("未找到该作品");
   var episodeResp = null;
   try {
     episodeResp = apiCall("/api/v1/app/client/resolve/episodes", { videoId: videoId });
@@ -1456,9 +1767,12 @@ function detail(sourceId) {
   var built = buildChapters(videoId, episodeResp ? episodeResp.episodes : [], video.player);
   var totalEpisode = Number(video.totalEpisodes || 0);
   if (!(totalEpisode > 0)) totalEpisode = built.chapters.length;
-  var tags = [trim(video.categoryName), Number(video.year) > 0 ? String(video.year) : "", trim(video.area)]
-    .concat(splitCsv(video.tags || video.types))
-    .filter(function (v) { return !!v; });
+  var tags = uniqueStrings(
+    [trim(video.categoryName), Number(video.year) > 0 ? String(video.year) : "", trim(video.area)]
+      .concat(splitCsv(video.tags || video.types))
+      .filter(function (v) { return !!v; })
+      .map(normalizeCategoryName)
+  );
   var drama = {
     id: host.dramaId(videoId),
     source: host.source,
@@ -1482,6 +1796,27 @@ function detail(sourceId) {
   if (isFinite(score) && score > 0) drama.score = String(score);
   if (Number(video.year) > 0) drama.year = String(video.year);
   return { drama: drama, chapters: built.chapters };
+}
+
+function detail(sourceId) {
+  var videoId = trim(sourceId);
+  if (!videoId) throw new Error("作品 ID 不能为空");
+  var key = "jcy.v1.detail." + encodeURIComponent(videoId);
+  var entry = readTimedCache(key);
+  if (timedCacheFresh(entry, CFG.DETAIL_CACHE_TTL_MS)) return entry.d;
+  try {
+    var result = fetchDetail(videoId);
+    writeTimedCache(key, result);
+    return result;
+  } catch (e) {
+    // Only connectivity/API failures fall back to stale data; a work
+    // that is gone or filtered out must stay gone.
+    if (entry && e.message === "加载作品详情失败") {
+      host.log("jcy 详情接口失败，使用缓存兜底: " + e.message);
+      return entry.d;
+    }
+    throw e;
+  }
 }
 
 /* ==================== 播放地址解析 ==================== */

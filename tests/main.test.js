@@ -103,14 +103,20 @@ check('playlist sanitization', () => {
   assert.ok(!media.playlist.includes('seg2'));
 });
 
-// Adult/non-anime detail is rejected
-check('detail adult filter', () => {
-  const { api } = load(req => {
-    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'X', categoryName: '伦理', totalEpisodes: 1 } } });
+// No adult-keyword blocklist: a normal anime whose title contains
+// 成人/写真 opens fine; a still-hidden section （综艺） detail is rejected
+check('adult-keyword title not filtered', () => {
+  const ok = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: '成人写真集', categoryName: '日漫', totalEpisodes: 1 } } });
     if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
     throw new Error('unexpected ' + req.url);
   });
-  assert.throws(() => api.detail('999'));
+  assert.strictEqual(ok.api.detail('999').drama.title, '成人写真集');
+  const hidden = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'X', categoryName: '综艺', totalEpisodes: 1 } } });
+    throw new Error('unexpected ' + req.url);
+  });
+  assert.throws(() => hidden.api.detail('998'));
 });
 
 // Chapters: union across lines, duplicates removed, one cache entry
@@ -127,7 +133,8 @@ check('chapter union and cache', () => {
   const detail = api.detail('999');
   assert.strictEqual(detail.chapters.map(c => c.currentEpisode).join(','), '1,2,3');
   assert.strictEqual(new Set(detail.chapters.map(c => c.id)).size, 3);
-  assert.strictEqual(Object.keys(cache).join(','), 'jcy.cpv.999');
+  assert.ok('jcy.cpv.999' in cache);
+  assert.strictEqual(Object.keys(cache).filter(k => k.startsWith('jcy.cpv.')).length, 1);
 });
 
 // Cover URLs are scheme-allowlisted
@@ -147,6 +154,302 @@ check('category cache refresh', () => {
     throw new Error('unexpected ' + req.url);
   }, cache);
   assert.strictEqual(api.validCategory('222222222222222'), true);
+});
+
+// Last-good host is reused first after a restart; the failed host cools
+// down and is not retried while the good one answers
+check('preferred host and cooldown', () => {
+  const cache = { 'jcy.v1.hosts': JSON.stringify(['https://dead.example', 'https://good.example']) };
+  const ok = () => jsonResp({ code: 200, data: { videos: [{ id: '1', title: 'A' }], pageinfo: { pages: 1 } } });
+  const first = load(req => {
+    if (req.url.includes('dead.example')) throw new Error('down');
+    return ok();
+  }, cache);
+  assert.strictEqual(first.api.catalogPage(1, '123456789012345').items.length, 1);
+  const second = load(() => ok(), cache);
+  assert.strictEqual(second.api.catalogPage(2, '123456789012345').items.length, 1);
+  assert.ok(second.calls[0].includes('good.example'));
+  assert.ok(!second.calls.some(u => u.includes('dead.example')));
+});
+
+// When every host is cooled down they are still tried
+check('all cooled still tried', () => {
+  const cache = {
+    'jcy.v1.hosts': JSON.stringify(['https://a.example']),
+    'jcy.v1.hostHealth': JSON.stringify({ good: '', cool: { 'https://a.example': Date.now() + 60000 } })
+  };
+  const { api, calls } = load(req => {
+    if (!req.url.includes('a.example')) throw new Error('down');
+    return jsonResp({ code: 200, data: { videos: [{ id: '1', title: 'A' }], pageinfo: { pages: 1 } } });
+  }, cache);
+  assert.strictEqual(api.catalogPage(1, '123456789012345').items.length, 1);
+  assert.ok(calls.some(u => u.includes('a.example')));
+  assert.ok(!calls[0].includes('a.example'));
+});
+
+// Learned hosts sit behind the defaults as a fallback tier
+check('learned host fallback', () => {
+  const cache = { 'jcy.v1.hostsLearned': JSON.stringify(['https://learned.example']) };
+  const { api, calls } = load(req => {
+    if (req.url.includes('learned.example')) {
+      return jsonResp({ code: 200, data: { videos: [{ id: '1', title: 'A' }], pageinfo: { pages: 1 } } });
+    }
+    throw new Error('down');
+  }, cache);
+  assert.strictEqual(api.catalogPage(1, '123456789012345').items.length, 1);
+  const learnedAt = calls.findIndex(u => u.includes('learned.example'));
+  assert.ok(learnedAt > 0);
+  assert.ok(calls.slice(0, learnedAt).some(u => u.includes('qbfbf.zshtys888.com')));
+});
+
+// Category catalog is served from the short cache on repeat
+check('catalog cache hit', () => {
+  let fetches = 0;
+  const { api } = load(() => {
+    fetches++;
+    return jsonResp({ code: 200, data: { videos: [{ id: '1', title: 'A' }], pageinfo: { pages: 1 } } });
+  });
+  api.catalogPage(1, '123456789012345');
+  api.catalogPage(1, '123456789012345');
+  assert.strictEqual(fetches, 1);
+});
+
+// Home recommend is dynamic: fetched live every time
+check('home recommend not fresh-cached', () => {
+  let fetches = 0;
+  const { api } = load(() => {
+    fetches++;
+    return jsonResp({ code: 200, data: { guessYouLike: { videos: [{ id: '1', title: 'A' }], pageinfo: { pages: 1 } } } });
+  });
+  api.catalogPage(1, '');
+  api.catalogPage(1, '');
+  assert.strictEqual(fetches, 2);
+});
+
+// Stale catalog cache covers an API outage
+check('catalog stale fallback', () => {
+  const stale = { items: [{ id: 'jcy:1', title: 'Old' }], hasMore: false };
+  const cache = {
+    'jcy.v1.cat.123456789012345.1': JSON.stringify({ t: Date.now() - 3600000, d: stale })
+  };
+  const { api } = load(() => { throw new Error('down'); }, cache);
+  assert.strictEqual(api.catalogPage(1, '123456789012345').items[0].title, 'Old');
+});
+
+// Detail is served from the short cache on repeat
+check('detail cache hit', () => {
+  let detailFetches = 0;
+  const { api } = load(req => {
+    if (req.url.includes('/video/detail')) {
+      detailFetches++;
+      return jsonResp({ code: 200, data: { video: { title: 'X', categoryName: '日漫', totalEpisodes: 1 } } });
+    }
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
+    throw new Error('unexpected ' + req.url);
+  });
+  api.detail('999');
+  api.detail('999');
+  assert.strictEqual(detailFetches, 1);
+});
+
+// Stale detail cache covers an API outage, but a filtered work stays gone
+check('detail stale fallback', () => {
+  const stale = { drama: { title: 'Old' }, chapters: [] };
+  const cache = {
+    'jcy.v1.detail.999': JSON.stringify({ t: Date.now() - 3600000, d: stale })
+  };
+  const down = load(() => { throw new Error('down'); }, cache);
+  assert.strictEqual(down.api.detail('999').drama.title, 'Old');
+  const filtered = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'X', categoryName: '综艺', totalEpisodes: 1 } } });
+    throw new Error('unexpected ' + req.url);
+  }, cache);
+  assert.throws(() => filtered.api.detail('999'));
+});
+
+// Dynamic sections （电影/电视剧/更多精彩） with no watchable items
+// stay out of the header, 动漫电影 stays; a legacy cache listing
+// unprobed 电影 is re-probed instead of trusted
+check('dynamic categories hidden when empty', () => {
+  let listCalls = 0;
+  const { api } = load(req => {
+    if (req.url.includes('/type/listActive')) return jsonResp({ code: 200, data: { types: [
+      { id: '395169485606850560', name: '电影' },
+      { id: '316918479042117632', name: '日漫' },
+      { id: '395169991744425984', name: '电视剧' },
+      { id: '316918480950525952', name: '动漫电影' },
+      { id: '395168235306913792', name: '更多精彩' }
+    ] } });
+    if (req.url.includes('/video/categoryList')) {
+      listCalls++;
+      // First three calls are the 电影/电视剧/更多精彩 probes: no
+      // watchable items (only still-hidden 综艺）. The fourth is the
+      // 动漫电影 page.
+      if (listCalls <= 3) return jsonResp({ code: 200, data: { videos: [
+        { id: '9', title: 'Variety Show', categoryName: '综艺' }
+      ], pageinfo: { pages: 1 } } });
+      return jsonResp({ code: 200, data: { videos: [
+        { id: '1', title: 'Live Action', categoryName: '电影' },
+        { id: '2', title: 'Anime Film', categoryName: '动漫电影' }
+      ], pageinfo: { pages: 1 } } });
+    }
+    throw new Error('unexpected ' + req.url);
+  });
+  assert.strictEqual(api.categories(true).map(c => c.name).join(','), '日漫,动漫电影');
+  const page = api.catalogPage(1, '316918480950525952');
+  assert.strictEqual(page.items.length, 1);
+  assert.strictEqual(page.items[0].title, 'Anime Film');
+
+  const cache = { 'jcy.v1.cats': JSON.stringify([
+    { id: '395169485606850560', name: '电影' },
+    { id: '316918479042117632', name: '日漫' }
+  ]) };
+  const cached = load(req => {
+    if (req.url.includes('/type/listActive')) return jsonResp({ code: 200, data: { types: [
+      { id: '395169485606850560', name: '电影' },
+      { id: '316918479042117632', name: '日漫' }
+    ] } });
+    if (req.url.includes('/video/categoryList')) return jsonResp({ code: 200, data: { videos: [], pageinfo: { pages: 0 } } });
+    throw new Error('unexpected ' + req.url);
+  }, cache);
+  assert.strictEqual(cached.api.categories(false).map(c => c.name).join(','), '日漫');
+});
+
+// Once 电影/电视剧 hold real items they appear in the header, and
+// 更多精彩 holding only 电视剧 items appears too (电视剧 is itself
+// dynamic); catalog items are visible (综艺 still filtered, adult
+// keywords no longer blocked), detail opens, search stays strict on
+// non-anime categories, probe verdict cached
+check('dynamic category appears when populated', () => {
+  const cache = {};
+  let probeCalls = 0;
+  let catalogCalls = 0;
+  const { api, calls } = load(req => {
+    if (req.url.includes('/type/listActive')) return jsonResp({ code: 200, data: { types: [
+      { id: '316918479042117632', name: '日漫' },
+      { id: '395169485606850560', name: '电影' },
+      { id: '395169991744425984', name: '电视剧' },
+      { id: '395168235306913792', name: '更多精彩' }
+    ] } });
+    if (req.url.includes('/video/categoryList')) {
+      catalogCalls++;
+      if (catalogCalls === 1) { // 电影 probe: populated
+        probeCalls++;
+        return jsonResp({ code: 200, data: { videos: [
+          { id: '1', title: 'Real Film', categoryName: '电影' }
+        ], pageinfo: { pages: 1, total: 1 } } });
+      }
+      if (catalogCalls === 2) { // 电视剧 probe: populated
+        probeCalls++;
+        return jsonResp({ code: 200, data: { videos: [
+          { id: '9', title: 'TV Drama', categoryName: '电视剧' }
+        ], pageinfo: { pages: 1, total: 1 } } });
+      }
+      if (catalogCalls === 3) { // 更多精彩 probe: only 电视剧 items
+        probeCalls++;
+        return jsonResp({ code: 200, data: { videos: [
+          { id: '9', title: 'TV Drama', categoryName: '电视剧' }
+        ], pageinfo: { pages: 1, total: 1 } } });
+      }
+      if (catalogCalls === 4) return jsonResp({ code: 200, data: { videos: [ // 电影 catalog page
+        { id: '1', title: 'Real Film', categoryName: '电影' },
+        { id: '2', title: '伦理片', categoryName: '电影' },
+        { id: '3', title: 'TV Drama', categoryName: '电视剧' },
+        { id: '5', title: 'Variety Show', categoryName: '综艺' }
+      ], pageinfo: { pages: 1 } } });
+      return jsonResp({ code: 200, data: { videos: [ // 电视剧 catalog page
+        { id: '9', title: 'TV Drama', categoryName: '电视剧' },
+        { id: '6', title: '伦理剧', categoryName: '电视剧' }
+      ], pageinfo: { pages: 1 } } });
+    }
+    if (req.url.includes('/video/search')) return jsonResp({ code: 200, data: { videos: [
+      { id: '1', title: 'Real Film', categoryName: '电影' },
+      { id: '9', title: 'TV Drama', categoryName: '电视剧' },
+      { id: '4', title: 'Anime', categoryName: '日漫' },
+      { id: '7', title: '成人写真', categoryName: '日漫' }
+    ], pageinfo: { pages: 1 } } });
+    throw new Error('unexpected ' + req.url);
+  }, cache);
+  assert.strictEqual(api.categories(true).map(c => c.name).join(','), '日漫,电影,电视剧,更多精彩');
+  assert.strictEqual(probeCalls, 3);
+  // Forced refresh reuses the cached probe verdicts, no re-probing
+  assert.strictEqual(api.categories(true).map(c => c.name).join(','), '日漫,电影,电视剧,更多精彩');
+  assert.strictEqual(probeCalls, 3);
+  const page = api.catalogPage(1, '395169485606850560');
+  assert.strictEqual(page.items.map(i => i.title).join(','), 'Real Film,伦理片,TV Drama');
+  const tvPage = api.catalogPage(1, '395169991744425984');
+  assert.strictEqual(tvPage.items.map(i => i.title).join(','), 'TV Drama,伦理剧');
+  // Search keeps the strict non-anime filter, adult keywords pass
+  assert.strictEqual(api.search(1, 'Film').items.map(i => i.title).join(','), 'Anime,成人写真');
+  assert.ok(calls.length > 0);
+
+  // Restart with the same cache: header from cache, no network
+  const restarted = load(() => { throw new Error('no net'); }, cache);
+  assert.strictEqual(restarted.api.categories(false).map(c => c.name).join(','), '日漫,电影,电视剧,更多精彩');
+
+  // Detail opens for 电影/电视剧 items, adult-keyword titles included
+  const detailOk = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'Real Film', categoryName: '电影', totalEpisodes: 1 } } });
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
+    throw new Error('unexpected ' + req.url);
+  });
+  assert.strictEqual(detailOk.api.detail('1').drama.title, 'Real Film');
+  const tvDetailOk = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: 'TV Drama', categoryName: '电视剧', totalEpisodes: 1 } } });
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
+    throw new Error('unexpected ' + req.url);
+  });
+  assert.strictEqual(tvDetailOk.api.detail('9').drama.title, 'TV Drama');
+  const tvDetailAdult = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: '伦理剧', categoryName: '电视剧', totalEpisodes: 1 } } });
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
+    throw new Error('unexpected ' + req.url);
+  });
+  assert.strictEqual(tvDetailAdult.api.detail('6').drama.title, '伦理剧');
+  const detailAdult = load(req => {
+    if (req.url.includes('/video/detail')) return jsonResp({ code: 200, data: { video: { title: '伦理片', categoryName: '电影', totalEpisodes: 1 } } });
+    if (req.url.includes('/resolve/episodes')) return jsonResp({ code: 200, data: { episodes: [{ code: 'mp4', episodeNum: 1 }] } });
+    throw new Error('unexpected ' + req.url);
+  });
+  assert.strictEqual(detailAdult.api.detail('2').drama.title, '伦理片');
+});
+
+// Simp/trad twins of one category collapse to a single simplified
+// header (different ids: the simplified entry wins; stale cache with
+// both twins is cleaned on read; fallback names are simplified)
+check('simp/trad category dedupe', () => {
+  const { api } = load(req => {
+    if (req.url.includes('/type/listActive')) return jsonResp({ code: 200, data: { types: [
+      { id: '111111111111111', name: '國漫' },
+      { id: '316918479834841088', name: '国漫' },
+      { id: '316918481483202560', name: '韓國動漫' },
+      { id: '316918480950525952', name: '动漫电影' },
+      { id: '316918480950525952', name: '動漫電影' }
+    ] } });
+    if (req.url.includes('/video/categoryList')) return jsonResp({ code: 200, data: { videos: [
+      { id: '1', title: 'A', categoryName: '韩国动漫', tags: '韓國動漫,爱情' }
+    ], pageinfo: { pages: 1 } } });
+    throw new Error('unexpected ' + req.url);
+  });
+  const cats = api.categories(true);
+  assert.strictEqual(cats.map(c => c.name).join(','), '国漫,韩国动漫,动漫电影');
+  assert.strictEqual(cats[0].id, '316918479834841088');
+  const page = api.catalogPage(1, '316918481483202560');
+  assert.strictEqual(page.items[0].tags.join(','), '韩国动漫,爱情');
+
+  const cache = { 'jcy.v1.cats': JSON.stringify([
+    { id: '316918479834841088', name: '國漫' },
+    { id: '316918479834841088', name: '国漫' },
+    { id: '316918481835524097', name: '歐美動漫' }
+  ]) };
+  const cached = load(() => { throw new Error('no net'); }, cache);
+  assert.strictEqual(cached.api.categories(false).map(c => c.name).join(','), '国漫,欧美动漫');
+
+  const offline = load(() => { throw new Error('down'); });
+  assert.strictEqual(
+    offline.api.categories(true).map(c => c.name).join(','),
+    '日漫,国漫,韩国动漫,动漫电影,欧美动漫,动态漫,其他动漫'
+  );
 });
 
 console.log(passed + ' tests passed');
