@@ -17,7 +17,9 @@ concurrency:
 jobs:
   health:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 定时运行有随机延迟，最长30分钟。
+    # 原15分钟超时会在延迟期间取消定时运行，故改为45分钟。
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
