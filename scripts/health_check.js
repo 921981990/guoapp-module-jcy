@@ -89,9 +89,22 @@ const KEYWORDS = ["鬼灭", "进击", "咒术", "海贼", "火影", "间谍", "�
 const cats = step("categories", () => api.categories(true),
   (r) => Array.isArray(r) && r.length > 0);
 pause();
-step("catalog",
-  () => api.catalogPage(1 + Math.floor(Math.random() * 3), cats ? pick(cats).id : ""),
-  (r) => r && Array.isArray(r.items) && r.items.length > 0);
+// Some categories hold only a handful of items （电视剧/更多精彩/韩国动漫）,
+// so a random page 2-3 legitimately comes back empty and must not fail the
+// check. Shuffle the categories and try page 1 of up to four of them; the
+// step only fails when every tried category returns nothing.
+step("catalog", () => {
+  const shuffled = (cats || []).slice().sort(() => Math.random() - 0.5);
+  let last = null;
+  for (const cat of shuffled.slice(0, 4)) {
+    last = api.catalogPage(1, cat.id);
+    const count = last && Array.isArray(last.items) ? last.items.length : 0;
+    console.error("catalog try category=" + (cat.name || cat.id) + " items=" + count);
+    if (count > 0) return last;
+    pause();
+  }
+  return last;
+}, (r) => r && Array.isArray(r.items) && r.items.length > 0);
 pause();
 const keyword = pick(KEYWORDS);
 const search = step("search", () => api.search(1, keyword),
